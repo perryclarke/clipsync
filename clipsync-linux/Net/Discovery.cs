@@ -40,8 +40,22 @@ public sealed class Discovery : IAsyncDisposable
 
     private sealed record Endpoint(List<IPEndPoint> Addresses);
 
+    /// Consecutive connect attempts that never reached each peer, and when
+    /// the next is due. A trusted machine that is switched off would
+    /// otherwise be dialled every tick for as long as this daemon ran.
+    /// Cleared by a connection or by a fresh advertisement.
+    private readonly ConcurrentDictionary<string, int> _failures = new();
+    private readonly ConcurrentDictionary<string, DateTime> _notBefore = new();
+
+    /// Addresses remembered per peer. One peer resolves at several, and
+    /// they churn (IPv6 privacy addresses rotate daily), so without a bound
+    /// a long-running daemon collects dead ones, each costing a full connect
+    /// timeout before the live address is reached.
+    private const int MaxAddressesPerPeer = 6;
+    private static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(5);
+
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromSeconds(30);
 
     public Discovery(Identity identity, TrustStore trust, PeerRegistry peers,
                      IDiscoveryBackend? backend = null)
@@ -90,7 +104,7 @@ public sealed class Discovery : IAsyncDisposable
             // Advertising `stream` matches the Mac. Windows omits it here,
             // harmlessly: capability gating is on the Hello's caps, never
             // the TXT record. See HANDOFF.md.
-            ["caps"] = "text,image,files,rich,stream",
+            ["caps"] = string.Join(",", PeerConnection.LocalCaps),
             ["pend"] = _trust.IsEmpty ? "1" : "0",
         });
     }
@@ -111,6 +125,10 @@ public sealed class Discovery : IAsyncDisposable
     {
         if (svc.DidHex == _identity.DidHex) return;   // ourselves
 
+        // PROTOCOL.md §3: ignore records whose `v` is not understood.
+        if (!svc.Txt.TryGetValue("v", out var v) || v != "1") return;
+        if (svc.DidHex.Length != 64 || !svc.DidHex.All(Uri.IsHexDigit)) return;
+
         var key = svc.DidHex;
         var endpoint = new IPEndPoint(svc.Address, svc.Port);
 
@@ -121,8 +139,16 @@ public sealed class Discovery : IAsyncDisposable
         var entry = _endpoints.GetOrAdd(key, _ => new Endpoint(new List<IPEndPoint>()));
         lock (entry.Addresses)
         {
-            if (!entry.Addresses.Contains(endpoint)) entry.Addresses.Add(endpoint);
+            // Most recently seen last; connects try them newest first.
+            entry.Addresses.Remove(endpoint);
+            entry.Addresses.Add(endpoint);
+            while (entry.Addresses.Count > MaxAddressesPerPeer) entry.Addresses.RemoveAt(0);
         }
+
+        // A fresh advertisement is news: whatever was concluded about this
+        // peer being unreachable is out of date.
+        _failures.TryRemove(key, out _);
+        _notBefore.TryRemove(key, out _);
 
         var trusted = _trust.Contains(key);
         _peers.OnDiscovered(key, svc.Name, trusted);
@@ -137,6 +163,7 @@ public sealed class Discovery : IAsyncDisposable
     public void ConnectToPeer(string didHex)
     {
         var key = didHex.ToLowerInvariant();
+        _notBefore.TryRemove(key, out _);
         TryConnect(key);
         _ = RefreshAdvertisementAsync();
     }
@@ -159,9 +186,9 @@ public sealed class Discovery : IAsyncDisposable
         {
             List<IPEndPoint> targets;
             lock (endpoint.Addresses) targets = endpoint.Addresses.ToList();
+            targets.Reverse();                         // newest first
 
-            // IPv6 first: that is what the protocol is specified on, and a
-            // peer advertising both will usually be reachable on either.
+            // IPv6 first, and within a family the most recently advertised.
             foreach (var target in targets.OrderByDescending(
                          t => t.AddressFamily == AddressFamily.InterNetworkV6))
             {
@@ -178,6 +205,11 @@ public sealed class Discovery : IAsyncDisposable
                     _peers.Adopt(pc);
                     pc.Start();
                     Identity.Log($"Discovery: connected to {key[..8]} at {target}");
+                    // TCP reached it. If the handshake is then refused the
+                    // peer is up and waiting on its user, which is worth
+                    // retrying at the plain interval, not backing off from.
+                    _failures.TryRemove(key, out _);
+                    _notBefore.TryRemove(key, out _);
                     return;
                 }
                 catch (Exception ex)
@@ -190,6 +222,12 @@ public sealed class Discovery : IAsyncDisposable
             // Every advertised address refused. That is evidence, not a
             // guess, so the registry can stop saying "Looking…".
             _peers.MarkUnreachable(key);
+            var n = _failures.AddOrUpdate(key, 1, (_, old) => old + 1);
+            // 30 s, 60 s, 120 s … capped at five minutes.
+            var delay = TimeSpan.FromSeconds(Math.Min(MaxBackoff.TotalSeconds,
+                MaintenanceInterval.TotalSeconds * Math.Pow(2, n - 1)));
+            _notBefore[key] = DateTime.UtcNow + delay;
+            Identity.Log($"Discovery: {key[..8]} unreachable {n}×, next attempt in {delay.TotalSeconds:F0} s");
         }
         finally
         {
@@ -227,8 +265,11 @@ public sealed class Discovery : IAsyncDisposable
                 foreach (var entry in _trust.All())
                 {
                     var key = entry.DidHex.ToLowerInvariant();
-                    if (!_peers.IsConnected(key)) TryConnect(key);
+                    if (_peers.IsConnected(key)) continue;
+                    if (_notBefore.TryGetValue(key, out var due) && DateTime.UtcNow < due) continue;
+                    TryConnect(key);
                 }
+                _peers.ExpireKnocks(DateTime.UtcNow);
                 await RefreshAdvertisementAsync();
             }
             catch (Exception ex)

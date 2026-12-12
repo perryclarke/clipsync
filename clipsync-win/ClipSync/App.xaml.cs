@@ -49,6 +49,7 @@ public partial class App : Application
             Peers.ShouldSendTo = did => Pause.ShouldSendTo(did);
 
             Watcher.OnLocalCopy = item => Peers.Broadcast(item);
+            Watcher.HasRecipients = () => Peers.HasRecipients;
             Peers.OnRemoteItem = item => Writer.Apply(item);
 
             // Before the watcher, so the seed entry predates any copy.

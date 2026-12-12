@@ -34,13 +34,24 @@ internal static class ClipboardFormats
         new("image/png", ["image/png"]),
     ];
 
-    /// The X target carrying copied files, handled separately because one
-    /// target expands into several wire formats (one per file).
-    public const string UriListTarget = "text/uri-list";
-
-    /// What the other two clients call a copied file. Contents are not
-    /// transferred on any platform — only the path travels.
+    /// What 0.8 clients sent for a copied file: its path, with no contents.
+    /// No longer sent, and still skipped on arrival from an older peer.
     public const string FileUrlMime = "application/x-file-url";
+
+    /// The target password managers add to a copy that should not be
+    /// recorded or sent on (KeePassXC, KWallet, Bitwarden). Its value is the
+    /// text "secret".
+    public const string PasswordHintTarget = "x-kde-passwordManagerHint";
+
+    /// True when the selection carries the password-manager hint.
+    public static bool IsConcealed(ICollection<string> targets, Func<string, byte[]?> receive)
+    {
+        if (!targets.Contains(PasswordHintTarget)) return false;
+        var value = receive(PasswordHintTarget);
+        // An owner that offers the target but yields nothing still meant it.
+        if (value is null || value.Length == 0) return true;
+        return System.Text.Encoding.ASCII.GetString(value).Trim().Equals("secret", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// Targets to offer for a canonical MIME when we own the selection.
     ///
@@ -57,15 +68,4 @@ internal static class ClipboardFormats
         "image/jpeg" => ["image/jpeg"],
         _ => [mime],
     };
-
-    /// Decode one `text/uri-list` line into a filesystem path, or null if
-    /// it is a comment, blank, or not a local file.
-    public static string? PathFromUriListLine(string line)
-    {
-        line = line.Trim();
-        if (line.Length == 0 || line.StartsWith('#')) return null;
-        if (!line.StartsWith("file://", StringComparison.OrdinalIgnoreCase)) return null;
-        try { return Uri.UnescapeDataString(new Uri(line).AbsolutePath); }
-        catch { return null; }
-    }
 }

@@ -94,7 +94,7 @@ public class IdentityTests
         var second = Identity.LoadOrCreate(tmp.Store);
 
         Assert.Equal(first.DidHex, second.DidHex);
-        Assert.Equal(first.Ed25519Private.GetEncoded(), second.Ed25519Private.GetEncoded());
+        Assert.Equal(first.TlsCertificate.RawData, second.TlsCertificate.RawData);
     }
 
     /// TLS 1.3 client authentication needs the private key attached to the
@@ -129,13 +129,20 @@ public class IdentityTests
         using var tmp = new TempStore();
         Identity.LoadOrCreate(tmp.Store);
 
-        foreach (var name in new[] { "tls.pfx", "ed25519.key" })
-        {
-            var path = Path.Combine(tmp.Dir, name);
-            Assert.True(File.Exists(path), $"{name} was not written");
-            var mode = File.GetUnixFileMode(path);
-            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
-        }
+        var path = Path.Combine(tmp.Dir, "tls.pfx");
+        Assert.True(File.Exists(path), "tls.pfx was not written");
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+    }
+
+    /// 0.8 generated an Ed25519 key that nothing used. It is no longer
+    /// created, and one left by an older install is removed.
+    [Fact]
+    public void TheUnusedEd25519KeyIsNotKept()
+    {
+        using var tmp = new TempStore();
+        tmp.Store.Save("ed25519.key", new byte[32]);
+        Identity.LoadOrCreate(tmp.Store);
+        Assert.False(File.Exists(Path.Combine(tmp.Dir, "ed25519.key")));
     }
 }
 

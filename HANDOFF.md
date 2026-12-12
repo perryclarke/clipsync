@@ -1100,3 +1100,109 @@ Outstanding, in roughly the order worth doing:
 - **Linux has no peer-row status colour.** Deliberate, not an oversight —
   the reasoning and the recipe are under *Peer-row status colour* above. It
   is the one place the three platforms genuinely diverge after today.
+
+## Handoff 2026-12-12 — 1.0 hardening, first batch (no UI changes)
+
+Written on the Mac after a review of all three clients. Design record:
+`docs/superpowers/specs/2026-12-12-v1-hardening-design.md`. `PROTOCOL.md`
+was rewritten in the same change to describe what the clients do; read §2,
+§6.2, §7 and §8 again, they are different documents now.
+
+### What changed, all three platforms
+
+- **Loop suppression is a marker first.** Writers add a private marker
+  format; watchers skip a change carrying it without reading it. The hash
+  set remains as a fallback. Windows now stamps both hashes, which is the
+  fix Linux got in August and Windows never did: 0.8 Windows echoed every
+  item whose formats it could not all hold straight back to its sender.
+- **Concealed copies are not sent** (`org.nspasteboard.*`, the Windows
+  history-exclusion formats, `x-kde-passwordManagerHint`).
+- **Watchers do not read the clipboard when nobody would be sent it.**
+- **File paths and `hint` are no longer sent.**
+- **Untrusted rows are bounded** (names clamped, list capped, knock-only
+  rows expire, withdrawn advertisements remove their row on Mac and
+  Windows).
+- **Reconnect backs off** to five minutes for a peer that cannot be
+  reached; a peer that answers and refuses is retried at 30 s.
+- **Keepalive** is one ping per 30 s with a 100 s timeout.
+- **Protocol version is checked** in the TXT record and the Hello.
+- **Dead code removed:** the enrollment stubs, `PairWindow`, `TransferLog`,
+  the unused Ed25519 key and BouncyCastle with it.
+
+### Mac only
+
+- `recentItems` is gone. It held every item ever synced and nothing read it.
+- `FormatSelection` chooses what is sent: no TIFF beside a PNG, a lone TIFF
+  converted to PNG, private types only to peers with the new `uti` cap.
+- The pasteboard poll is 500 ms with 100 ms tolerance, was 200 ms.
+- Streams are paced by the send completion and abandoned when a newer item
+  is sent.
+- A certificate whose key cannot be read is refused. It used to get an
+  all-zero did.
+- The writer skips file URLs and mimes with no pasteboard type. It used to
+  write a foreign path as `public.file-url` and unknown mimes as
+  `public.data`.
+
+### Windows and Linux (shared `PeerConnection`, `PeerRegistry`, `Protocol`)
+
+- Writes are bounded at 30 s a frame, and the ping loop no longer waits on
+  the write lock, so a peer that stops reading is noticed.
+- A queued or part-streamed item stops when a newer one is queued.
+- Chunk frames are hand-encoded so the payload is written uncopied.
+  `ChunkFramingTests` checks the bytes against PeterO's decoder.
+- `CanonicalHash` no longer builds the whole input in memory.
+- TCP keepalive is no longer configured; the app ping is the keepalive.
+
+### Windows only
+
+- The watcher re-encodes a clipboard bitmap as PNG unless it already is PNG
+  or JPEG, and unwraps CF_HTML to bare markup; the writer wraps it again.
+- mDNS is queried only while a trusted peer is missing, every two minutes.
+- An mDNS goodbye removes the peer's endpoint and, if untrusted, its row.
+
+### Verified
+
+- **macOS:** `swift test`, 116 passed, 2 skipped; with
+  `CLIPSYNC_TLS_LOOPBACK=1` the loopback and cert-binding tests pass, which
+  exercises the new paced streaming over real TLS.
+- **Linux project, built and tested on this Mac** (a .NET 10 SDK was
+  installed under `~/tmp/dotnet` for the purpose): 108 passed. That covers
+  the shared connection, registry and codec, and the Linux watcher and
+  writer logic against fakes.
+- **Windows `ClipSync.Core` and its tests compile** here with
+  `-p:EnableWindowsTargeting=true`; 70 pass and the same 8 fail as on the
+  unmodified tree, all of them tests of Windows paths and Win32.
+- **Windows `Net/`, `Security/`, `Clipboard/` type-check** against the real
+  WinRT projections. Recipe: a library project targeting
+  `net10.0-windows10.0.26100.0` that `Compile Include`s those three
+  directories plus `StartupLauncher.cs`, references `ClipSync.Core`,
+  Makaretu, PeterO.Cbor and ProtectedData, and adds a stub
+  `static class App { public static StubDispatcher UIDispatcher; }` with a
+  `TryEnqueue(Action)`. Build with `-p:EnableWindowsTargeting=true`.
+
+### NOT verified
+
+- **Nothing was run live.** No build of this was launched on any machine,
+  so no log shows a marker being recognised, a concealed copy being
+  skipped, or two machines syncing. Do that first, on all three, with
+  `--debug`, reading both branches of each decision.
+- **The Windows app was not built**: the XAML compiler needs Windows. The
+  UI sources were not touched except for deleting `PairWindow`.
+- **Windows clipboard behaviour is from the documentation, not from a
+  machine.** In order of how likely each is to need adjusting:
+  1. `ClipboardMarkers.IsConcealedAsync` reading the two DWORD formats
+     through `DataPackageView.GetDataAsync`. If the value cannot be read
+     the copy is treated as concealed, so the failure mode is "a copy that
+     should have synced did not", visible in the log.
+  2. `pkg.SetData("ClipSync.RemoteWrite", "1")` being visible to
+     `view.Contains` / `IsClipboardFormatAvailable` on the next
+     `ContentChanged`. If not, the hash fallback still catches text; images
+     would echo. The log line to look for is "change is our own write".
+  3. `ReadImageAsync`'s decode and PNG re-encode of the clipboard bitmap.
+  4. `HtmlFormatHelper.GetStaticFragment` / `CreateHtmlFormat` round trip.
+- **Linux:** the X thread still wakes every 200 ms and Avahi `ItemRemove`
+  is not handled, so untrusted rows there still linger until restart. Both
+  want a Linux machine.
+- **Interop with 0.8.5** was reasoned about, not tested: 1.0 sends no
+  `hint`, no file URLs, pings less often, and a 0.8.5 Windows peer will
+  still echo. Upgrade every machine together.

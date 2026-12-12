@@ -80,7 +80,6 @@
 
   <ItemGroup>
     <PackageReference Include="PeterO.Cbor" Version="4.5.5" />
-    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.95.0" />
     <!-- GTK4 + libadwaita bindings for the app window. Managed P/Invoke
          only: the build needs no native packages, the runtime needs

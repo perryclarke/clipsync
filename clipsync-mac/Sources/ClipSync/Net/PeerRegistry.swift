@@ -57,8 +57,18 @@ final class PeerRegistry {
     /// discovery replacing the entry with the advertised name doesn't lose
     /// the fact that this one is waiting on an answer.
     private var knocked: Set<String> = []
+    /// When each knock-only row (no advertisement behind it) last knocked,
+    /// so they can be capped and aged out.
+    private var knockedAt: [String: Date] = [:]
 
     private static let lookingWindow: TimeInterval = 30
+    /// Untrusted rows are created by whoever is on the network: an mDNS
+    /// advertisement or a TCP connection with any certificate is enough.
+    /// Bounded so a hostile or merely crowded network cannot grow the list
+    /// (and this process) without limit.
+    static let maxPending = 32
+    static let maxKnockOnly = 8
+    static let knockLifetime: TimeInterval = 15 * 60
 
     // All state above is touched only on the main queue (Discovery runs
     // there and every connection callback is dispatched there), so no lock.
@@ -109,13 +119,49 @@ final class PeerRegistry {
 
     func isConnected(didHex: String) -> Bool { connections[didHex] != nil }
 
+    /// Whether a copy made now would be sent to anyone.
+    var hasRecipients: Bool {
+        connections.keys.contains { shouldSendTo?($0) ?? true }
+    }
+
+    /// Whether any of those recipients can use Mac-private types.
+    var recipientsTakePrivateTypes: Bool {
+        connections.contains { (shouldSendTo?($0.key) ?? true) && $0.value.peerCaps.contains("uti") }
+    }
+
     func notePending(name: String, didHex: String?, endpoint: NWEndpoint) {
         guard let didHex, connections[didHex] == nil else { return }
-        pending[didHex] = (
-            Peer(didHex: didHex, name: name, state: .pending),
-            endpoint
-        )
+        let peer = Peer(didHex: didHex, name: String(name.prefix(64)), state: .pending)
+        if let existing = pending[didHex] {
+            // Seen again, as it is on every reconnect tick. Only a change is
+            // worth a redraw.
+            if existing.peer == peer && existing.endpoint == endpoint { return }
+        } else if pending.count >= Self.maxPending {
+            return
+        }
+        pending[didHex] = (peer, endpoint)
+        knockedAt.removeValue(forKey: didHex)      // it has an advertisement now
         emit()
+    }
+
+    /// Drop untrusted rows whose advertisement has gone, so a device that
+    /// left the network leaves the list. Rows that exist only because the
+    /// device knocked have no advertisement to lose; those age out instead.
+    func prunePending(advertised: Set<String>, now: Date = Date()) {
+        var changed = false
+        for (hex, entry) in pending {
+            if entry.endpoint != nil {
+                if !advertised.contains(hex) { pending.removeValue(forKey: hex); knocked.remove(hex); changed = true }
+            } else if let at = knockedAt[hex], now.timeIntervalSince(at) > Self.knockLifetime {
+                pending.removeValue(forKey: hex); knocked.remove(hex); knockedAt.removeValue(forKey: hex)
+                changed = true
+            }
+        }
+        for hex in looking.keys where !advertised.contains(hex) && connections[hex] == nil {
+            // A trusted peer that stopped advertising is simply off.
+            if unreachable.insert(hex).inserted { changed = true }
+        }
+        if changed { emit() }
     }
 
     /// An incoming connection presented a certificate we don't trust, so the
@@ -132,12 +178,24 @@ final class PeerRegistry {
         // Record the knock even when the peer is already listed from
         // discovery: the row may exist, but that it is *waiting on us* is
         // what the menu-bar badge keys off, and only this says so.
-        var changed = knocked.insert(key).inserted
         if pending[key] == nil {
+            // A knock-only row. Anyone can cause one with a throwaway
+            // certificate, so keep few, and let a newcomer displace the
+            // stalest rather than be locked out by a flood.
+            if knockedAt.count >= Self.maxKnockOnly,
+               let oldest = knockedAt.min(by: { $0.value < $1.value })?.key {
+                pending.removeValue(forKey: oldest)
+                knocked.remove(oldest)
+                knockedAt.removeValue(forKey: oldest)
+            }
             pending[key] = (Peer(didHex: key, name: String(key.prefix(8)), state: .pending), nil)
-            changed = true
+            knockedAt[key] = Date()
+            knocked.insert(key)
+            emit()
+            return
         }
-        if changed { emit() }
+        if pending[key]?.endpoint == nil { knockedAt[key] = Date() }
+        if knocked.insert(key).inserted { emit() }
     }
 
     /// A trusted peer has been discovered but is not yet connected. Show it

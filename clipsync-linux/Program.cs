@@ -118,6 +118,7 @@ public static class Program
         var writer = new ClipboardWriter(clipboard);
         var watcher = new ClipboardWatcher(clipboard, writer, identity.Did, settings);
         watcher.OnLocalCopy = peers.Broadcast;
+        watcher.HasRecipients = () => peers.HasRecipients;
 
         var shutdown = new TaskCompletionSource();
 

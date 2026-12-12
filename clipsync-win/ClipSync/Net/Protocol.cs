@@ -16,15 +16,21 @@ public enum MessageType : byte
     Ping = 8,
     Pong = 9,
     ProtocolError = 10,
-    EnrollSalt = 128,
-    EnrollConfirmA = 129,
-    EnrollConfirmB = 130,
-    EnrollIdentity = 131,
+    // 3, 4, 7 and 10 are reserved and unimplemented; 128–131 were reserved
+    // for an enrollment that was never built. See PROTOCOL.md.
 }
 
 public static class Codec
 {
     public const int MaxFrameSize = 16 * 1024 * 1024;
+
+    /// PROTOCOL.md §11. Carried in the Hello and the TXT record; a peer on
+    /// any other value is not connected to.
+    public const int ProtocolVersion = 1;
+
+    public static bool HelloVersionSupported(CBORObject hello) =>
+        hello.ContainsKey("v") && hello["v"].IsNumber
+        && hello["v"].AsNumber().CanFitInInt32() && hello["v"].AsInt32() == ProtocolVersion;
 
     public static byte[] Frame(CBORObject body)
     {
@@ -44,7 +50,7 @@ public static class Codec
     {
         var o = CBORObject.NewMap();
         o.Add("t", (int)MessageType.Hello);
-        o.Add("v", 1);
+        o.Add("v", ProtocolVersion);
         o.Add("did", did);
         o.Add("name", name);
         var arr = CBORObject.NewArray();
@@ -92,12 +98,51 @@ public static class Codec
 
     public static byte[] EncodeFileChunk(ulong streamId, ulong offset, ReadOnlySpan<byte> data)
     {
-        var o = CBORObject.NewMap();
-        o.Add("t", (int)MessageType.FileChunk);
-        o.Add("stream_id", streamId);
-        o.Add("offset", offset);
-        o.Add("data", data.ToArray());
-        return Frame(o);
+        var header = EncodeFileChunkHeader(streamId, offset, data.Length);
+        var frame = new byte[header.Length + data.Length];
+        header.CopyTo(frame, 0);
+        data.CopyTo(frame.AsSpan(header.Length));
+        return frame;
+    }
+
+    /// Everything of a FileChunk frame except the payload bytes: the length
+    /// prefix, the map, and the header of the `data` byte string, which is
+    /// deliberately the last entry. The caller writes this and then the
+    /// payload straight from its own buffer, so a chunk is never copied to
+    /// be framed. Going through CBORObject cost three copies of each
+    /// megabyte.
+    public static byte[] EncodeFileChunkHeader(ulong streamId, ulong offset, int dataLength)
+    {
+        if (dataLength < 0) throw new ArgumentOutOfRangeException(nameof(dataLength));
+        var ms = new System.IO.MemoryStream(64);
+        ms.Write(stackalloc byte[4]);                    // length, filled in below
+        ms.WriteByte(0xA4);                              // map of 4
+        WriteText(ms, "t"); WriteHead(ms, 0, (ulong)MessageType.FileChunk);
+        WriteText(ms, "stream_id"); WriteHead(ms, 0, streamId);
+        WriteText(ms, "offset"); WriteHead(ms, 0, offset);
+        WriteText(ms, "data"); WriteHead(ms, 2, (ulong)dataLength);
+        var header = ms.ToArray();
+        var len = (long)header.Length - 4 + dataLength;
+        if (len > MaxFrameSize) throw new InvalidOperationException("oversize");
+        header[0] = (byte)(len >> 24); header[1] = (byte)(len >> 16);
+        header[2] = (byte)(len >> 8); header[3] = (byte)len;
+        return header;
+    }
+
+    private static void WriteText(System.IO.Stream s, string ascii)
+    {
+        WriteHead(s, 3, (ulong)ascii.Length);
+        foreach (var c in ascii) s.WriteByte((byte)c);
+    }
+
+    /// A CBOR head: major type and argument, in the shortest form.
+    private static void WriteHead(System.IO.Stream s, int major, ulong value)
+    {
+        var m = (byte)(major << 5);
+        if (value < 24) { s.WriteByte((byte)(m | (byte)value)); return; }
+        var size = value <= byte.MaxValue ? 1 : value <= ushort.MaxValue ? 2 : value <= uint.MaxValue ? 4 : 8;
+        s.WriteByte((byte)(m | (size switch { 1 => 24, 2 => 25, 4 => 26, _ => 27 })));
+        for (var shift = (size - 1) * 8; shift >= 0; shift -= 8) s.WriteByte((byte)(value >> shift));
     }
 
     public static byte[] EncodeFileEnd(ulong streamId, ulong totalSize, byte[] sha256)
@@ -135,8 +180,17 @@ public static class Codec
         return caps;
     }
 
-    public static MessageType? TypeOf(CBORObject body) =>
-        body.ContainsKey("t") ? (MessageType)body["t"].AsInt32() : null;
+    /// Null for anything that is not a map with a small integer `t`, which
+    /// callers ignore: an unknown type must not close the connection, and
+    /// must not be mistaken for a known one by truncation.
+    public static MessageType? TypeOf(CBORObject body)
+    {
+        if (body.Type != CBORType.Map || !body.ContainsKey("t")) return null;
+        var t = body["t"];
+        if (!t.IsNumber || !t.AsNumber().CanFitInInt32()) return null;
+        var v = t.AsInt32();
+        return v is >= 0 and <= 255 ? (MessageType)v : null;
+    }
 
     public static ClipboardItem? DecodeClipboardItem(CBORObject body)
     {

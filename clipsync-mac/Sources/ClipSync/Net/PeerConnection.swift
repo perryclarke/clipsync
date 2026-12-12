@@ -34,10 +34,17 @@ final class PeerConnection {
     private(set) var peerCaps: Set<String> = []
     var peerStreams: Bool { peerCaps.contains("stream") }
 
-    static let localCaps = ["text", "image", "files", "rich", "stream"]
+    /// `uti`: this peer can use Mac-private pasteboard types, so it is sent
+    /// them. Only Macs advertise it.
+    static let localCaps = ["text", "image", "rich", "stream", "uti"]
 
     /// Per-connection stream_id source for formats we stream out.
     private var nextStreamId: UInt64 = 1
+    /// Bumped by every `send(item:)`. A stream in progress checks it between
+    /// chunks and stops when a newer item has been sent: the clipboard has
+    /// moved on, and finishing the old transfer would only spend the link
+    /// and then overwrite the newer item on the far side.
+    private var sendGeneration: UInt64 = 0
     /// Reassembly of streamed items the peer sends us. Touched only on
     /// the connection's queue (receive handler and keepalive timer).
     private let assembler = StreamAssembler()
@@ -48,9 +55,16 @@ final class PeerConnection {
     /// connect attempt that never reached the peer (→ unreachable) from a
     /// live link that later dropped.
     private(set) var becameReady = false
+    /// The TCP connect worked and the handshake was then refused: the peer
+    /// is up and simply has not trusted us yet. Distinct from unreachable,
+    /// because it is worth retrying promptly rather than backing off.
+    private(set) var refusedByPeer = false
 
-    private static let pingInterval: TimeInterval = 20
-    private static let idleTimeout: TimeInterval = 75
+    /// One ping per 30 s is the only traffic an idle link carries. The
+    /// timeout allows three to go missing. A 0.8 peer pings every 20 s and
+    /// times out at 75 s, which these still satisfy.
+    private static let pingInterval: TimeInterval = 30
+    private static let idleTimeout: TimeInterval = 100
     private static let readyTimeout: TimeInterval = 15
 
     init(connection: NWConnection, identity: Identity, trustStore: TrustStore, role: PeerRole) {
@@ -82,7 +96,11 @@ final class PeerConnection {
                 self.sendHello()
                 self.readLoop()
                 self.startKeepalive()
-            case .failed, .cancelled:
+            case .failed(let error), .waiting(let error):
+                if case .tls = error { self.refusedByPeer = true }
+                if case .waiting = state { break }
+                fallthrough
+            case .cancelled:
                 self.keepaliveTimer?.invalidate()
                 self.keepaliveTimer = nil
                 self.onClose?()
@@ -106,10 +124,20 @@ final class PeerConnection {
 
     /// Put a locally built (all-inline) item on the wire: small formats
     /// inline, large ones as FileChunk/FileEnd streams after the item
-    /// frame, per StreamPlanner. NWConnection.send preserves order, so
-    /// the sequence of sends is the sequence on the wire. PROTOCOL.md
-    /// §6.5, §10.
+    /// frame, per StreamPlanner. PROTOCOL.md §6.5, §10.
+    ///
+    /// Chunks are paced by the connection: each is encoded and handed over
+    /// only when the previous one has been taken, so a large item costs one
+    /// chunk of extra memory per peer rather than a second copy of itself,
+    /// and a slow peer holds nothing but its place in the item.
     func send(item: ClipboardItem) {
+        sendGeneration &+= 1
+        let generation = sendGeneration
+        let item = peerCaps.contains("uti") ? item : item.withoutPrivateFormats()
+        guard !item.formats.isEmpty else {
+            onLog?("nothing in the item this peer can use, not sending")
+            return
+        }
         let plan = StreamPlanner.plan(item, peerStreams: peerStreams) {
             defer { nextStreamId += 1 }
             return nextStreamId
@@ -122,18 +150,33 @@ final class PeerConnection {
             return
         }
         send(Codec.encodeClipboardItem(wire))
-        for st in plan.streams {
+        pump(plan.streams, index: 0, offset: 0, generation: generation)
+    }
+
+    private func pump(_ streams: [StreamPlanner.OutStream], index: Int, offset: Int, generation: UInt64) {
+        guard index < streams.count else { return }
+        guard generation == sendGeneration else {
+            onLog?("abandoning stream \(streams[index].streamId): a newer item has been sent")
+            return
+        }
+        let st = streams[index]
+        if offset == 0 {
             onLog?(String(format: "streaming %.1f MB as stream %llu", Double(st.data.count) / 1048576, st.streamId))
-            var off = 0
-            while off < st.data.count {
-                let n = min(StreamPlanner.chunkBytes, st.data.count - off)
-                send(Codec.encodeFileChunk(streamId: st.streamId, offset: UInt64(off),
-                                           data: st.data.subdata(in: off ..< off + n)))
-                off += n
-            }
+        }
+        if offset >= st.data.count {
             send(Codec.encodeFileEnd(streamId: st.streamId, totalSize: UInt64(st.data.count),
                                      sha256: Data(SHA256.hash(data: st.data))))
+            pump(streams, index: index + 1, offset: 0, generation: generation)
+            return
         }
+        let n = min(StreamPlanner.chunkBytes, st.data.count - offset)
+        let start = st.data.startIndex + offset
+        let frame = Codec.encodeFileChunk(streamId: st.streamId, offset: UInt64(offset),
+                                          data: st.data[start ..< start + n])
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard error == nil else { return }
+            self?.pump(streams, index: index, offset: offset + n, generation: generation)
+        })
     }
 
     /// Read the peer's leaf certificate from this connection's own
@@ -150,8 +193,8 @@ final class PeerConnection {
         ) { cert in
             if leaf == nil { leaf = sec_certificate_copy_ref(cert).takeRetainedValue() }
         }
-        guard ok, let leaf else { return false }
-        peerDid = TrustStore.spkiSha256(of: leaf)
+        guard ok, let leaf, let did = TrustStore.spkiSha256(of: leaf) else { return false }
+        peerDid = did
         return true
     }
 
@@ -227,8 +270,15 @@ final class PeerConnection {
                let verified = self.peerDid, Data(claimed) != verified {
                 onLog?("hello did mismatch: claimed \(Data(claimed).prefix(4).map { String(format: "%02x", $0) }.joined()) != cert \(verified.prefix(4).map { String(format: "%02x", $0) }.joined())")
             }
+            // PROTOCOL.md §6.1: a peer speaking another protocol version is
+            // not one whose frames we can interpret. Close rather than guess.
+            guard case let .map(hm) = cbor, case .unsignedInt(Codec.protocolVersion)? = hm["v"] else {
+                onLog?("hello with an unsupported protocol version, closing")
+                close()
+                return
+            }
             if case let .map(m) = cbor,
-               case let .utf8String(n)? = m["name"] { self.peerName = n }
+               case let .utf8String(n)? = m["name"] { self.peerName = String(n.prefix(64)) }
             peerCaps = Codec.decodeHelloCaps(cbor)
             peerVersion = Codec.decodeHelloVersion(cbor)
             onLog?("hello from \(peerName ?? "?") \(peerVersion ?? "?") \(peerDid?.prefix(4).map { String(format: "%02x", $0) }.joined() ?? "?")")

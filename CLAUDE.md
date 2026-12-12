@@ -17,18 +17,32 @@ straight out of `clipsync-win` (see below), so that tree must not be edited
 to accommodate Linux.
 
 `PROTOCOL.md` is the source of truth for the wire format and state machines.
-Change it *first*, then both implementations. `HANDOFF.md` is a running log of
-design decisions, per-platform verification status, and where the code
-deviates from the original plan (notably: trust is two-sided TOFU, not the
-SPAKE2 PIN enrollment §7 still describes).
+Change it *first*, then both implementations. It was rewritten for 1.0 to
+describe what the clients do; keep it that way. `HANDOFF.md` is a running log
+of design decisions and per-platform verification status.
 
 ## Building and testing
 
-Only the Linux client builds in this checkout. There is no Swift toolchain,
-and `clipsync-win` targets a Windows-only TFM
-(`net10.0-windows10.0.26100.0`). Work on the other two is
-read/write-and-hand-off; the receiving machine compiles. Say so plainly
-rather than claiming a change is verified.
+What builds depends on the machine. `clipsync-win` targets a Windows-only
+TFM (`net10.0-windows10.0.26100.0`) and its XAML compiler runs only on
+Windows, so off Windows the app itself never builds. Say plainly what was
+and was not compiled rather than claiming a change is verified.
+
+Off Windows, with a .NET 10 SDK, two things still catch most C# mistakes:
+
+```bash
+# ClipSync.Core and its tests compile anywhere (eight tests that exercise
+# Windows paths and Win32 fail off Windows; that is their baseline)
+dotnet build clipsync-win/ClipSync.Tests/ClipSync.Tests.csproj -p:EnableWindowsTargeting=true
+# the Linux project links PeerConnection, PeerRegistry, Protocol and Core,
+# and builds and tests on macOS as well as Linux
+dotnet test clipsync-linux/ClipSync.Linux.Tests/ClipSync.Linux.Tests.csproj
+```
+
+The Windows app's non-XAML sources (`Net/`, `Security/`, `Clipboard/`) can be
+type-checked against the real WinRT projections by compiling them into a
+throwaway library project with `EnableWindowsTargeting` and a stub `App`
+class; see the 2026-12-12 handoff.
 
 **macOS** (needs Xcode's toolchain; Command Line Tools swift often can't read
 the manifest):
@@ -120,11 +134,10 @@ together so the registry never learns what a pause is.
 ### Invariants that span both implementations
 
 - **`did` = lowercase hex SHA-256 of the raw X9.63 EC public point** (65
-  bytes) of the device's P-256 cert — *not* of the SPKI, whatever
-  `PROTOCOL.md` §2 says. All three clients hash the point; a client written
-  to the spec computes a different id and can never pair, with nothing in
-  any log to explain why. See `HANDOFF.md`, and the golden-vector tests in
-  `clipsync-linux/ClipSync.Linux.Tests/IdentityTests.cs`.
+  bytes) of the device's P-256 cert — *not* of the SPKI. A client that
+  hashes the SPKI computes a different id and can never pair, with nothing
+  in any log to explain why. See `PROTOCOL.md` §2 and the golden-vector
+  tests in `clipsync-linux/ClipSync.Linux.Tests/IdentityTests.cs`.
 - **Peer identity binds at the TLS handshake**, from the verified
   certificate, never from the `Hello` (see commit `7a03b72`).
 - **Trust is two-sided TOFU.** A pending peer shows a Trust button; the first
@@ -134,9 +147,20 @@ together so the registry never learns what a pause is.
   `FileChunk`s, item cap 100 MiB enforced by the sender (drop formats in
   order, log each drop). Streaming only to peers advertising the `stream`
   capability. Feature gating is on `caps`, never on `ver`.
-- **Loop suppression.** A remote item written locally stamps
-  `SHA-256(canonical bytes)` into a 5 s TTL set; the local watcher drops a
-  change whose hash matches. Plus: drop anything whose `origin_did` is ours.
+- **Loop suppression is a marker first, a hash second (§8).** A writer adds
+  a private marker format to what it puts on the clipboard and the watcher
+  skips any change carrying it, without reading it. The 5 s hash set is the
+  fallback, and a writer that drops formats stamps the hash of what it
+  wrote as well as of what arrived. Never rely on the hash alone: Windows
+  hands images and HTML back in a different encoding from the one written.
+- **One representation per piece of content, and nothing secret (§6.2).**
+  Watchers pick formats, they do not mirror the clipboard: no TIFF beside a
+  PNG, Mac-private types only to peers with the `uti` cap, no file paths,
+  and no change its owner marked concealed. `text/html` on the wire is bare
+  markup; Windows wraps and unwraps CF_HTML at the edge.
+- **Untrusted rows are attacker-controlled input.** Names are clamped, the
+  list is capped, knock-only rows age out. Keep it that way when touching
+  `PeerRegistry`.
 - **The settings JSON schema is shared.** `~/Library/Application
   Support/ClipSync/settings.json` and `%LOCALAPPDATA%\ClipSync\settings.json`
   hold the same keys (`excludedApps`, `pausedPeers`, `hiddenPeers`). Match the

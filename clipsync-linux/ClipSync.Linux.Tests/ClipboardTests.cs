@@ -15,21 +15,6 @@ namespace ClipSync.Linux.Tests;
 /// writes are recognised on the way back.
 public class ClipboardFormatTests
 {
-    [Fact]
-    public void PathFromUriListLine_DecodesFileUris()
-    {
-        Assert.Equal("/home/perry/a b.txt",
-            ClipboardFormats.PathFromUriListLine("file:///home/perry/a%20b.txt"));
-    }
-
-    [Theory]
-    [InlineData("# comment")]
-    [InlineData("")]
-    [InlineData("   ")]
-    [InlineData("http://example.com/x")]      // not a local file
-    public void PathFromUriListLine_IgnoresWhatIsNotALocalFile(string line)
-        => Assert.Null(ClipboardFormats.PathFromUriListLine(line));
-
     /// Older X clients ask for UTF8_STRING or STRING and never look for a
     /// MIME-typed target, so text must be offered under those names too.
     [Fact]
@@ -122,34 +107,81 @@ public class ClipboardWatcherTests
         Assert.Null(Capture(offer));
     }
 
-    /// Copied files travel as one path-only format each, matching what the
-    /// Windows client produces from StorageItems.
+    /// A copied file used to travel as its path, which no other machine
+    /// could use. It is no longer sent at all.
     [Fact]
-    public void UriList_BecomesOneFileUrlFormatPerFile()
+    public void CopiedFilesAreNotSent()
     {
         var offer = new FakeOffer(new Dictionary<string, byte[]>
         {
-            ["text/uri-list"] = Utf8("file:///tmp/one.txt\nfile:///tmp/two%20b.txt\n#comment\n"),
+            ["text/uri-list"] = Utf8("file:///tmp/one.txt\n"),
         });
 
-        var item = Capture(offer);
-
-        Assert.NotNull(item);
-        Assert.Equal(2, item!.Formats.Count);
-        Assert.All(item.Formats, f => Assert.Equal(ClipboardFormats.FileUrlMime, f.Mime));
-        Assert.Equal("/tmp/one.txt", Encoding.UTF8.GetString(item.Formats[0].Inline!));
-        Assert.Equal("/tmp/two b.txt", Encoding.UTF8.GetString(item.Formats[1].Inline!));
+        Assert.Null(Capture(offer));
     }
 
+    /// The first 80 characters of the text used to ride along as a `hint`
+    /// that nothing displayed. It is a second copy of the content, so it is
+    /// gone.
     [Fact]
-    public void Hint_IsTheFirstTextFormatTruncated()
+    public void NoHintIsSent()
     {
         var offer = new FakeOffer(new Dictionary<string, byte[]>
         {
             ["text/plain;charset=utf-8"] = Utf8(new string('x', 200)),
         });
 
-        Assert.Equal(80, Capture(offer)!.Hint!.Length);
+        Assert.Null(Capture(offer)!.Hint);
+    }
+
+    /// Password managers mark a copy with x-kde-passwordManagerHint. Such a
+    /// copy stays on this machine.
+    [Theory]
+    [InlineData("secret")]
+    [InlineData("")]
+    public void PasswordManagerCopyIsNotSent(string hint)
+    {
+        var offer = new FakeOffer(new Dictionary<string, byte[]>
+        {
+            ["text/plain;charset=utf-8"] = Utf8("hunter2"),
+            ["x-kde-passwordManagerHint"] = Utf8(hint),
+        });
+
+        Assert.Null(Capture(offer));
+    }
+
+    [Fact]
+    public void HintTargetWithAnotherValueIsAnOrdinaryCopy()
+    {
+        var offer = new FakeOffer(new Dictionary<string, byte[]>
+        {
+            ["text/plain;charset=utf-8"] = Utf8("hello"),
+            ["x-kde-passwordManagerHint"] = Utf8("public"),
+        });
+
+        Assert.NotNull(Capture(offer));
+    }
+
+    /// With nobody to send to, the selection is not converted at all.
+    [Fact]
+    public void NothingIsReadWhenThereIsNoRecipient()
+    {
+        var offer = new FakeOffer(new Dictionary<string, byte[]>
+        {
+            ["text/plain;charset=utf-8"] = Utf8("hello"),
+        });
+        var backend = new FakeBackend();
+        var watcher = new ClipboardWatcher(backend, new ClipboardWriter(backend), new byte[32], TempSettings())
+        {
+            HasRecipients = () => false,
+        };
+        ClipboardItem? got = null;
+        watcher.OnLocalCopy = i => got = i;
+        watcher.Start();
+        backend.Raise(offer);
+
+        Assert.Null(got);
+        Assert.Empty(offer.Received);
     }
 
     [Fact]
@@ -364,5 +396,11 @@ internal sealed class FakeOffer : IClipboardOffer
 
     public IReadOnlyList<string> MimeTypes => _data.Keys.ToList();
     public string? SourceApp { get; }
-    public byte[]? Receive(string mimeType) => _data.TryGetValue(mimeType, out var b) ? b : null;
+    /// Every target asked for, in order: tests assert on what was *not* read.
+    public List<string> Received { get; } = new();
+    public byte[]? Receive(string mimeType)
+    {
+        Received.Add(mimeType);
+        return _data.TryGetValue(mimeType, out var b) ? b : null;
+    }
 }

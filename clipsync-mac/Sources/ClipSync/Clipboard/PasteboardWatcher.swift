@@ -7,6 +7,14 @@ import Crypto
 final class PasteboardWatcher {
     var onLocalCopy: ((ClipboardItem) -> Void)?
 
+    /// Whether anyone would be sent a copy made right now. When nobody
+    /// would, the pasteboard is not read at all: reading makes the owning
+    /// app render every type, which for a large image is real work done for
+    /// no one.
+    var hasRecipients: (() -> Bool)?
+    /// Whether any of those recipients can use Mac-private types.
+    var recipientsTakePrivateTypes: (() -> Bool)?
+
     private let pasteboard = NSPasteboard.general
     private weak var writer: PasteboardWriter?
     private let identity: Identity
@@ -16,6 +24,13 @@ final class PasteboardWatcher {
     private var lastTick = Date()
     private var timer: Timer?
     private var nextSeq: UInt64 = 1
+
+    /// NSPasteboard has no change notification, so this is a poll. Half a
+    /// second is below what anyone notices between copying here and pasting
+    /// on another machine, and the tolerance lets the system fold the wakeup
+    /// into others it was making anyway.
+    private static let pollInterval: TimeInterval = 0.5
+    private static let pollTolerance: TimeInterval = 0.1
 
     init(identity: Identity, writer: PasteboardWriter,
          foreground: ForegroundRing, settings: AppSettings) {
@@ -39,9 +54,10 @@ final class PasteboardWatcher {
         // a menu or popover is tracking, so a copy made from a context menu
         // (or while our own popover is open) would sit unprocessed — and
         // rapid copies would coalesce into one once the menu closed.
-        let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        t.tolerance = Self.pollTolerance
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -60,6 +76,27 @@ final class PasteboardWatcher {
         guard current != lastChangeCount else { return }
         lastChangeCount = current
 
+        // Every exit below logs. "No line" must never be the evidence for
+        // anything, because it is indistinguishable from the change never
+        // reaching this method.
+        let types = (pasteboard.pasteboardItems ?? []).flatMap { $0.types.map(\.rawValue) }
+
+        // Our own write of a remote item, recognised by the marker type the
+        // writer adds. Checked before anything is read: it is the common
+        // case on a receiving machine, and it needs no bytes and no hash.
+        if FormatSelection.isOwnWrite(types) {
+            Log.write("PasteboardWatcher: change #%d is our own write, not sending", current)
+            return
+        }
+        if FormatSelection.isConcealed(types) {
+            Log.write("PasteboardWatcher: change #%d is marked concealed or transient, not sending", current)
+            return
+        }
+        if hasRecipients?() == false {
+            Log.write("PasteboardWatcher: change #%d has nobody to go to, not reading it", current)
+            return
+        }
+
         guard let item = snapshot() else {
             // A change with nothing readable is worth one line: without it,
             // a denied pasteboard read is indistinguishable from no copy
@@ -68,16 +105,15 @@ final class PasteboardWatcher {
             return
         }
 
-        // Loop suppression stays first: if the exclusion check
-        // short-circuited it, the recent-write marker would survive into
-        // the next copy and cause a spurious echo.
-        if writer?.consumeRecentWrite(matching: item.canonicalHash) == true { return }
+        // Second line of loop suppression, for a write of ours that came
+        // back without its marker (a clipboard manager re-publishing it).
+        if writer?.consumeRecentWrite(matching: item.canonicalHash) == true {
+            Log.write("PasteboardWatcher: change #%d matches a recent write of ours, not sending", current)
+            return
+        }
 
         // Suppress transmission only — the item is already in the local
         // clipboard and clipboard history, and deliberately stays there.
-        // Both branches log: "no suppression line" alone must never be
-        // the evidence that a copy went out, because it is
-        // indistinguishable from the copy never reaching this decision.
         let decision = SuppressionPolicy.decide(ring: foreground, settings: settings,
                                                 windowStart: windowStart, windowEnd: now)
         if decision.suppress {
@@ -92,15 +128,21 @@ final class PasteboardWatcher {
 
     private func snapshot() -> ClipboardItem? {
         guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return nil }
-        var formats: [ClipFormat] = []
-
+        // Types in pasteboard order across items, each remembering the item
+        // that holds it so the read goes to the right one.
+        var owners: [String: NSPasteboardItem] = [:]
+        var types: [String] = []
         for pbItem in items {
             for type in pbItem.types {
-                guard let data = pbItem.data(forType: type) else { continue }
-                let mime = uti_to_mime(type.rawValue)
-                formats.append(ClipFormat(mime: mime, size: UInt64(data.count), payload: .inline(data)))
+                types.append(type.rawValue)
+                if owners[type.rawValue] == nil { owners[type.rawValue] = pbItem }
             }
         }
+        let formats = FormatSelection.select(
+            types: types,
+            includePrivate: recipientsTakePrivateTypes?() ?? true,
+            read: { owners[$0]?.data(forType: NSPasteboard.PasteboardType($0)) },
+            tiffToPng: { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })
         guard !formats.isEmpty else { return nil }
 
         let item = ClipboardItem(
@@ -108,19 +150,10 @@ final class PasteboardWatcher {
             originDid: identity.did,
             tsMs: UInt64(Date().timeIntervalSince1970 * 1000),
             formats: formats,
-            hint: firstTextHint(formats)
+            hint: nil
         )
         nextSeq &+= 1
         return item
-    }
-
-    private func firstTextHint(_ formats: [ClipFormat]) -> String? {
-        for f in formats where f.mime.hasPrefix("text/") {
-            if case .inline(let d) = f.payload, let s = String(data: d, encoding: .utf8) {
-                return String(s.prefix(80))
-            }
-        }
-        return nil
     }
 }
 
@@ -140,7 +173,9 @@ func uti_to_mime(_ uti: String) -> String {
     }
 }
 
-func mime_to_uti(_ mime: String) -> String {
+/// The pasteboard type for a wire mime, or nil when there is none worth
+/// writing.
+func mime_to_uti(_ mime: String) -> String? {
     switch mime {
     case "text/plain;charset=utf-8", "text/plain": return "public.utf8-plain-text"
     case "text/rtf":    return "public.rtf"
@@ -148,11 +183,13 @@ func mime_to_uti(_ mime: String) -> String {
     case "image/png":   return "public.png"
     case "image/jpeg":  return "public.jpeg"
     case "image/tiff":  return "public.tiff"
-    case "application/x-file-url": return "public.file-url"
     default:
-        if mime.hasPrefix("application/x-uti;") {
-            return String(mime.dropFirst("application/x-uti;".count))
+        if mime.hasPrefix(FormatSelection.privatePrefix) {
+            let uti = String(mime.dropFirst(FormatSelection.privatePrefix.count))
+            // Never let a peer plant our own control types.
+            if uti == FormatSelection.markerType || FormatSelection.concealedTypes.contains(uti) { return nil }
+            return uti.isEmpty ? nil : uti
         }
-        return "public.data"
+        return nil
     }
 }

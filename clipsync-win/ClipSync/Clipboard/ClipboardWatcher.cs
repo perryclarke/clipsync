@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
 using WinClipboard = Windows.ApplicationModel.DataTransfer.Clipboard;
 using ClipSync.Net;
 using ClipSync.Security;
@@ -15,6 +17,12 @@ namespace ClipSync.Clipboard;
 public sealed class ClipboardWatcher
 {
     public Action<ClipboardItem>? OnLocalCopy;
+
+    /// Whether anyone would be sent a copy made right now. When nobody
+    /// would, the clipboard is not read at all: reading makes the owning
+    /// app render every format, which for a large image is real work done
+    /// for no one.
+    public Func<bool>? HasRecipients;
 
     private readonly ClipboardWriter _writer;
     private readonly ForegroundTracker _foreground;
@@ -45,6 +53,32 @@ public sealed class ClipboardWatcher
         try
         {
             var view = WinClipboard.GetContent();
+
+            // Every exit logs: "no line" must never be the evidence for
+            // anything, because it looks the same as the change never
+            // reaching this method.
+
+            // Our own write of a remote item, recognised by the marker format
+            // the writer adds. Checked before anything is read: it is the
+            // common case on a receiving machine, it needs no bytes and no
+            // hash, and unlike the hash it survives Windows handing back an
+            // image or HTML in a different encoding from the one written.
+            if (ClipboardMarkers.IsOwnWrite(view))
+            {
+                Identity.Log("ClipboardWatcher: change is our own write, not sending");
+                return;
+            }
+            if (await ClipboardMarkers.IsConcealedAsync(view))
+            {
+                Identity.Log("ClipboardWatcher: change is excluded from clipboard history by its owner, not sending");
+                return;
+            }
+            if (HasRecipients is { } any && !any())
+            {
+                Identity.Log("ClipboardWatcher: change has nobody to go to, not reading it");
+                return;
+            }
+
             var formats = new List<ClipFormat>();
 
             if (view.Contains(StandardDataFormats.Text))
@@ -55,43 +89,42 @@ public sealed class ClipboardWatcher
             }
             if (view.Contains(StandardDataFormats.Html))
             {
-                var s = await view.GetHtmlFormatAsync();
-                var bytes = System.Text.Encoding.UTF8.GetBytes(s);
-                formats.Add(new ClipFormat("text/html", (ulong)bytes.Length, bytes, null));
+                // Windows holds HTML as CF_HTML: the markup wrapped in a
+                // header of byte offsets. On the wire text/html is the
+                // markup alone, which is what the other platforms hold.
+                var cfHtml = await view.GetHtmlFormatAsync();
+                var fragment = HtmlFormatHelper.GetStaticFragment(cfHtml);
+                if (!string.IsNullOrEmpty(fragment))
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(fragment);
+                    formats.Add(new ClipFormat("text/html", (ulong)bytes.Length, bytes, null));
+                }
             }
             if (view.Contains(StandardDataFormats.Bitmap))
             {
-                var stream = await view.GetBitmapAsync();
-                using var raw = await stream.OpenReadAsync();
-                var buf = new byte[raw.Size];
-                var reader = new Windows.Storage.Streams.DataReader(raw);
-                await reader.LoadAsync((uint)raw.Size);
-                reader.ReadBytes(buf);
-                formats.Add(new ClipFormat("image/png", (ulong)buf.Length, buf, null));
-            }
-            if (view.Contains(StandardDataFormats.StorageItems))
-            {
-                var items = await view.GetStorageItemsAsync();
-                foreach (var it in items)
-                {
-                    var bytes = System.Text.Encoding.UTF8.GetBytes(it.Path);
-                    formats.Add(new ClipFormat("application/x-file-url", (ulong)bytes.Length, bytes, null));
-                }
+                if (await ReadImageAsync(view) is { } image) formats.Add(image);
             }
 
-            if (formats.Count == 0) return;
+            if (formats.Count == 0)
+            {
+                Identity.Log("ClipboardWatcher: change had no formats we carry");
+                return;
+            }
 
             var item = new ClipboardItem(
                 _seq++,
                 Identity.Current.Did,
                 (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 formats,
-                FirstTextHint(formats));
+                null);
 
-            // Loop suppression stays first: if the exclusion check
-            // short-circuited it, the recent-write marker would survive
-            // into the next copy and cause a spurious echo.
-            if (_writer.ConsumeRecentWrite(item.CanonicalHash())) return;
+            // Second line of loop suppression, for a write of ours that came
+            // back without its marker (a clipboard manager re-publishing it).
+            if (_writer.ConsumeRecentWrite(item.CanonicalHash()))
+            {
+                Identity.Log("ClipboardWatcher: change matches a recent write of ours, not sending");
+                return;
+            }
 
             // Suppress transmission only — the item is already in the
             // local clipboard and Win+V, and we deliberately leave it
@@ -105,21 +138,57 @@ public sealed class ClipboardWatcher
                 return;
             }
 
+            Identity.Log($"ClipboardWatcher: sending item ({item.Formats.Count} formats)");
             OnLocalCopy?.Invoke(item);
         }
-        catch { /* ignore; clipboard APIs can throw transiently */ }
+        catch (Exception ex)
+        {
+            // Clipboard APIs throw transiently (another process has it open).
+            Identity.Log($"ClipboardWatcher: {ex.GetType().Name} reading the clipboard, change not sent");
+        }
     }
 
-    private static string? FirstTextHint(List<ClipFormat> fs)
+    /// The clipboard image as a wire format. Windows hands back whatever
+    /// container the bitmap was stored in, usually an uncompressed BMP, so
+    /// anything that is not already PNG or JPEG is re-encoded as PNG: that
+    /// is what the format is labelled as, what the other platforms can
+    /// paste, and a fraction of the size.
+    private static async Task<ClipFormat?> ReadImageAsync(DataPackageView view)
     {
-        foreach (var f in fs)
+        var reference = await view.GetBitmapAsync();
+        using var source = await reference.OpenReadAsync();
+        if (source.Size == 0 || source.Size > StreamPlanner.MaxItemBytes * 4)
         {
-            if (f.Mime.StartsWith("text/") && f.Inline is { } b)
-            {
-                var s = System.Text.Encoding.UTF8.GetString(b);
-                return s.Length <= 80 ? s : s.Substring(0, 80);
-            }
+            Identity.Log($"ClipboardWatcher: image of {source.Size} bytes not read");
+            return null;
         }
-        return null;
+
+        var raw = new byte[source.Size];
+        using (var reader = new DataReader(source.GetInputStreamAt(0)))
+        {
+            await reader.LoadAsync((uint)source.Size);
+            reader.ReadBytes(raw);
+        }
+
+        if (raw.Length >= 8 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47)
+            return new ClipFormat("image/png", (ulong)raw.Length, raw, null);
+        if (raw.Length >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF)
+            return new ClipFormat("image/jpeg", (ulong)raw.Length, raw, null);
+
+        source.Seek(0);
+        var decoder = await BitmapDecoder.CreateAsync(source);
+        using var bitmap = await decoder.GetSoftwareBitmapAsync();
+        using var encoded = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, encoded);
+        encoder.SetSoftwareBitmap(bitmap);
+        await encoder.FlushAsync();
+
+        var png = new byte[encoded.Size];
+        using (var reader = new DataReader(encoded.GetInputStreamAt(0)))
+        {
+            await reader.LoadAsync((uint)encoded.Size);
+            reader.ReadBytes(png);
+        }
+        return new ClipFormat("image/png", (ulong)png.Length, png, null);
     }
 }

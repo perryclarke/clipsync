@@ -37,20 +37,57 @@ public sealed class PeerRegistry
     /// OnDiscovered replacing the entry with the advertised name does not
     /// lose the fact that this one is waiting on an answer.
     private readonly ConcurrentDictionary<string, byte> _knocked = new();
+    /// When each knock-only row (no advertisement behind it) last knocked,
+    /// so they can be capped and aged out.
+    private readonly ConcurrentDictionary<string, DateTime> _knockOnly = new();
     private readonly string _localDidHex;
 
     private static readonly TimeSpan LookingWindow = TimeSpan.FromSeconds(30);
 
+    /// Untrusted rows are created by whoever is on the network: an mDNS
+    /// advertisement or a TCP connection with any certificate is enough.
+    /// Bounded so a hostile or merely crowded network cannot grow the list
+    /// (and this process) without limit.
+    public const int MaxPending = 32;
+    public const int MaxKnockOnly = 8;
+    public static readonly TimeSpan KnockLifetime = TimeSpan.FromMinutes(15);
+
     public PeerRegistry(string localDidHex) { _localDidHex = localDidHex; }
 
     public bool IsConnected(string didHex) => _connections.ContainsKey(didHex.ToLowerInvariant());
+
+    /// Whether a copy made now would be sent to anyone. Lets a watcher skip
+    /// reading the clipboard at all when the answer is no.
+    public bool HasRecipients
+    {
+        get
+        {
+            foreach (var hex in _connections.Keys)
+                if (ShouldSendTo is not { } gate || gate(hex)) return true;
+            return false;
+        }
+    }
+
+    private static string Clamp(string s) => s.Length <= 64 ? s : s[..64];
 
     /// Called by Discovery whenever a service instance is seen on the network.
     public void OnDiscovered(string didHex, string name, bool trusted)
     {
         var key = didHex.ToLowerInvariant();
         var state = trusted ? PeerState.Looking : PeerState.Pending;
-        _discovered[key] = new Peer(key, name, state);
+        var peer = new Peer(key, Clamp(name), state);
+        if (_discovered.TryGetValue(key, out var existing))
+        {
+            // Seen again, as it is on every mDNS refresh. Only a change is
+            // worth a redraw.
+            if (existing == peer) return;
+        }
+        else if (!trusted && _discovered.Count >= MaxPending + MaxKnockOnly)
+        {
+            return;
+        }
+        _discovered[key] = peer;
+        _knockOnly.TryRemove(key, out _);          // it has an advertisement now
         if (trusted && _firstSeen.TryAdd(key, DateTime.UtcNow))
         {
             // Nothing else re-emits when the window lapses, so schedule the
@@ -79,12 +116,58 @@ public sealed class PeerRegistry
         var changed = _knocked.TryAdd(key, 0);
         if (!_discovered.ContainsKey(key))
         {
+            // A knock-only row. Anyone can cause one with a throwaway
+            // certificate, so keep few, and let a newcomer displace the
+            // stalest rather than be locked out by a flood.
+            while (_knockOnly.Count >= MaxKnockOnly)
+            {
+                var oldest = _knockOnly.MinBy(kv => kv.Value).Key;
+                Forget(oldest);
+            }
             _discovered[key] = new Peer(key, key[..8], PeerState.Pending);
+            _knockOnly[key] = DateTime.UtcNow;
             changed = true;
+        }
+        else if (_knockOnly.ContainsKey(key))
+        {
+            _knockOnly[key] = DateTime.UtcNow;
         }
         if (!changed) return;
         Security.Identity.Log($"PeerRegistry.OnRefusedInbound: {key[..8]} shown as pending");
         Emit();
+    }
+
+    private void Forget(string key)
+    {
+        _discovered.TryRemove(key, out _);
+        _knocked.TryRemove(key, out _);
+        _knockOnly.TryRemove(key, out _);
+    }
+
+    /// The peer's advertisement has gone (an mDNS goodbye, or it dropped out
+    /// of the browse set). An untrusted row leaves the list with it; a
+    /// trusted one stays, as Offline.
+    public void OnWithdrawn(string didHex)
+    {
+        var key = didHex.ToLowerInvariant();
+        if (!_discovered.TryGetValue(key, out var peer)) return;
+        if (peer.State == PeerState.Pending) Forget(key);
+        else if (!_connections.ContainsKey(key)) _unreachable.TryAdd(key, 0);
+        Emit();
+    }
+
+    /// Age out knock-only rows: they have no advertisement whose withdrawal
+    /// could remove them. Called from the discovery maintenance loop.
+    public void ExpireKnocks(DateTime nowUtc)
+    {
+        var changed = false;
+        foreach (var (key, at) in _knockOnly)
+        {
+            if (nowUtc - at <= KnockLifetime) continue;
+            Forget(key);
+            changed = true;
+        }
+        if (changed) Emit();
     }
 
     /// The user has answered the question the badge was asking. Called from
@@ -136,6 +219,7 @@ public sealed class PeerRegistry
             // settles anything the peer was waiting to be asked.
             _unreachable.TryRemove(hex, out _);
             _knocked.TryRemove(hex, out _);
+            _knockOnly.TryRemove(hex, out _);
             while (true)
             {
                 if (_connections.TryAdd(hex, pc)) break;
@@ -180,10 +264,8 @@ public sealed class PeerRegistry
     {
         var list = new List<Peer>();
         var connected = new HashSet<string>();
-        Security.Identity.Log($"GetAll: _connections.Count={_connections.Count}");
         foreach (var (hex, pc) in _connections)
         {
-            Security.Identity.Log($"  connected: {hex} name={pc.PeerName}");
             list.Add(new Peer(hex, pc.PeerName ?? "Peer", PeerState.Online, pc.PeerVersion));
             connected.Add(hex);
         }
@@ -193,7 +275,6 @@ public sealed class PeerRegistry
                 list.Add(peer with { State = ResolveState(hex, peer),
                                      Knocked = _knocked.ContainsKey(hex) });
         }
-        Security.Identity.Log($"GetAll: returning {list.Count} peers");
         return list;
     }
 

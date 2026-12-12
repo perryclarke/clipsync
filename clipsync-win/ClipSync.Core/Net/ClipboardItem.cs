@@ -22,19 +22,21 @@ public sealed record ClipboardItem(
     /// the macOS implementation byte-for-byte.</summary>
     public byte[] CanonicalHash()
     {
-        using var sha = SHA256.Create();
+        // Fed to the hash piece by piece: assembling the input first held
+        // two more copies of the whole item for the length of the call.
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var sorted = new List<ClipFormat>(Formats);
         sorted.Sort((a, b) => string.CompareOrdinal(a.Mime, b.Mime));
-        var ms = new MemoryStream();
+        ReadOnlySpan<byte> zero = stackalloc byte[] { 0 };
+        ReadOnlySpan<byte> ff = stackalloc byte[] { 0xff };
         foreach (var f in sorted)
         {
-            var mb = System.Text.Encoding.UTF8.GetBytes(f.Mime);
-            ms.Write(mb, 0, mb.Length);
-            ms.WriteByte(0);
-            if (f.Inline is { } inl) ms.Write(inl, 0, inl.Length);
-            ms.WriteByte(0xff);
+            sha.AppendData(System.Text.Encoding.UTF8.GetBytes(f.Mime));
+            sha.AppendData(zero);
+            if (f.Inline is { } inl) sha.AppendData(inl);
+            sha.AppendData(ff);
         }
-        return sha.ComputeHash(ms.ToArray());
+        return sha.GetHashAndReset();
     }
 }
 

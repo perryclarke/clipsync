@@ -4,7 +4,7 @@ LAN-only, end-to-end encrypted clipboard sync between macOS 15+,
 Windows 11 25H2+ and Ubuntu 26.04+. No cloud. mDNS + mTLS 1.3 over IPv6. Items land in
 both the active clipboard and the OS clipboard history where the OS has
 one (macOS 15 Clipboard History / Win+V; Linux has no equivalent — see
-*Platform differences on Linux*). Current release: **0.8.0** on all three,
+*Platform differences on Linux*). Current release: **0.8.5** on all three,
 kept in step because they share a wire protocol and a settings schema.
 
 ## Installation
@@ -32,7 +32,7 @@ yourself and importing that file into *Trusted Root Certification
 Authorities* and *Trusted Publishers*.
 
 **Ubuntu 26.04+.** Install with `sudo apt install
-./clipsync_0.8.0_amd64.deb` rather than `dpkg -i`, so the dependencies
+./clipsync_0.8.5_amd64.deb` rather than `dpkg -i`, so the dependencies
 resolve. Files land in `/opt/clipsync` with a `/usr/bin/clipsync`
 symlink, alongside a `systemd --user` unit and an autostart entry, and
 the daemon starts at your next login; `systemctl --user daemon-reload &&
@@ -119,6 +119,28 @@ all of them.
 apps are matched by X11 `WM_CLASS`, typed in directly (find one with
 `xprop WM_CLASS` and a click on the window). See *Platform differences
 on Linux* for what this can and cannot match.
+
+### What is and is not synced
+
+Text, rich text (HTML, and RTF where the receiving platform has it) and
+images. One copy of each: a screenshot goes as its PNG, not as the PNG
+plus the uncompressed TIFF or BMP the clipboard also holds, and an image
+held only as TIFF or BMP is converted to PNG first. Types that only a Mac
+can use (a web archive, an app's private formats) are sent to other Macs
+and to nobody else.
+
+Not synced:
+
+- **Anything a password manager marks as secret.** A copy flagged
+  concealed or transient on macOS (`org.nspasteboard.*`), excluded from
+  clipboard history on Windows
+  (`ExcludeClipboardContentFromMonitorProcessing` and friends), or carrying
+  `x-kde-passwordManagerHint` on Linux stays on the machine it was copied
+  on. 1Password, KeePassXC, Bitwarden and the like set these.
+- **Files.** Copying a file in Finder or Explorer sends nothing. (0.8
+  sent the path, which no other machine could use.)
+- **Copies made while nobody is listening.** With no peer connected, or
+  with sending paused, the clipboard is not even read.
 
 ### Debug section
 
@@ -279,12 +301,14 @@ with loop suppression, trust-store persistence, pause/resume, excluded
 apps, and the menu-bar / tray UI are in place and internally consistent
 across all three codebases.
 
-Trust is two-sided TOFU (see `HANDOFF.md`, *Trust flow*): a newly
-discovered peer shows as untrusted with a **Trust** button; clicking it
-on both sides pins the peer's key, and once a Hello completes both sides
-promote it to the persistent trust store, so future launches reconnect
-without clicks. That is the intended design for a LAN-only personal
-tool.
+Trust is two-sided TOFU (see `PROTOCOL.md` §7): a newly discovered peer
+shows as untrusted with a **Trust** button; clicking it on both sides
+pins the peer's key, and future launches reconnect without clicks. The
+name on an untrusted row is whatever that device chose to advertise, so
+on a network you share with strangers check the 8-character fingerprint
+on the row against the one the other machine shows for itself. The list
+of untrusted devices is capped, and a device that leaves the network
+leaves the list.
 
 Items are synced whole up to **100 MiB**: formats up to 64 KiB travel
 inline, larger ones (images, big text) are streamed in 1 MiB chunks and
@@ -298,16 +322,13 @@ the `stream` capability and receive only the ≤ 64 KiB formats.
 
 Still open:
 
-1. **File contents are not transferred.** A copied file arrives as its
-   path only (`application/x-file-url`), which the other machine cannot
-   use; the writers skip it. Sending file bytes (destination folder,
-   many files, name collisions) is a separate piece of work that would
-   reuse the same chunk stream.
-
-The macOS self-signed `SecIdentity` builder (`Identity.swift`
-`createKeychainIdentity()`) and its Windows counterpart
-(`Identity.cs` `CreateSelfSignedCert()`) are **complete** — earlier
-revisions of this list described them as stubs; they no longer are.
+1. **File contents are not transferred.** A copied file is not synced
+   at all. Sending file bytes (destination folder, many files, name
+   collisions) is a separate piece of work that would reuse the same
+   chunk stream.
+2. **Pairing has no code to compare.** See the fingerprint note above.
+3. **A single device cannot be un-trusted.** *Start over* forgets them
+   all.
 
 ## Disclosure
 While I have 40 years experience with C, 30 with C++ and 20 with Objective-C, I have not

@@ -34,6 +34,19 @@ public sealed class Discovery
     private readonly ConcurrentDictionary<string, Endpoint> _endpoints = new();
     private readonly ConcurrentDictionary<string, byte> _connecting = new();
 
+    /// Consecutive connect attempts that never reached each peer, and when
+    /// the next is due. A trusted machine that is switched off would
+    /// otherwise be dialled every tick for as long as this process ran.
+    /// Cleared by a connection or by a fresh advertisement.
+    private readonly ConcurrentDictionary<string, int> _failures = new();
+    private readonly ConcurrentDictionary<string, DateTime> _notBefore = new();
+    /// Which did each advertised instance name belongs to, so a goodbye
+    /// (which carries only the name) can be matched to its peer.
+    private readonly ConcurrentDictionary<string, string> _instanceDids = new();
+
+    private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(5);
+
     public Discovery(Identity identity, TrustStore trust, PeerRegistry peers)
     {
         _identity = identity;
@@ -92,10 +105,11 @@ public sealed class Discovery
         profile.AddProperty("v", "1");
         profile.AddProperty("did", _identity.DidHex);
         profile.AddProperty("name", Environment.MachineName);
-        profile.AddProperty("caps", "text,image,files,rich");
+        profile.AddProperty("caps", string.Join(",", PeerConnection.LocalCaps));
         profile.AddProperty("pend", _trust.IsEmpty ? "1" : "0");
 
         sd.ServiceInstanceDiscovered += (_, e) => OnInstanceDiscovered(e.ServiceInstanceName.ToString(), e.Message);
+        sd.ServiceInstanceShutdown += (_, e) => OnInstanceShutdown(e.ServiceInstanceName.ToString());
         mdns.Start();
         sd.Advertise(profile);
         try { sd.Announce(profile); } catch { /* unsolicited announce is best-effort */ }
@@ -285,10 +299,18 @@ public sealed class Discovery
     {
         if (!svcName.Contains("_clipsync._tcp")) return;
 
+        // PROTOCOL.md §3: ignore records whose `v` is not understood.
+        if (TryReadProperty(msg, "v") != Codec.ProtocolVersion.ToString()) return;
         var didHex = TryReadProperty(msg, "did");
         if (didHex is null) return;
         var key = didHex.ToLowerInvariant();
+        if (key.Length != 64 || !key.All(Uri.IsHexDigit)) return;
         if (key == _identity.DidHex) return;   // self
+        _instanceDids[NormalizeDnsName(svcName)] = key;
+        // A fresh advertisement is news: whatever was concluded about this
+        // peer being unreachable is out of date.
+        _failures.TryRemove(key, out _);
+        _notBefore.TryRemove(key, out _);
 
         var name = TryReadProperty(msg, "name") ?? svcName;
 
@@ -319,9 +341,20 @@ public sealed class Discovery
             TryConnect(key);
     }
 
+    /// The peer said goodbye. Its endpoint is dead, so stop dialling it, and
+    /// an untrusted device that has left drops out of the list.
+    private void OnInstanceShutdown(string svcName)
+    {
+        if (!_instanceDids.TryRemove(NormalizeDnsName(svcName), out var key)) return;
+        Identity.Log($"Discovery: {key[..8]} withdrew its advertisement");
+        _endpoints.TryRemove(key, out _);
+        _peers.OnWithdrawn(key);
+    }
+
     /// Called after the user clicks Trust — try to connect using cached endpoint.
     public void ConnectToPeer(string didHex)
     {
+        _notBefore.TryRemove(didHex.ToLowerInvariant(), out _);
         TryConnect(didHex.ToLowerInvariant());
         try { _sd?.QueryServiceInstances("_clipsync._tcp"); } catch { }
     }
@@ -428,16 +461,25 @@ public sealed class Discovery
         var tick = 0;
         while (true)
         {
-            await Task.Delay(TimeSpan.FromSeconds(15));
+            await Task.Delay(MaintenanceInterval);
             tick++;
             try
             {
+                var missing = false;
                 foreach (var entry in _trust.All())
                 {
                     var key = entry.DidHex.ToLowerInvariant();
-                    if (!_peers.IsConnected(key)) TryConnect(key);
+                    if (_peers.IsConnected(key)) continue;
+                    missing = true;
+                    if (_notBefore.TryGetValue(key, out var due) && DateTime.UtcNow < due) continue;
+                    TryConnect(key);
                 }
-                if (tick % 2 == 0) _sd?.QueryServiceInstances("_clipsync._tcp");
+                _peers.ExpireKnocks(DateTime.UtcNow);
+                // Ask the network only while someone we trust is missing,
+                // and then every two minutes: a peer that comes up announces
+                // itself, which is what normally brings it back. With
+                // everyone connected an idle machine sends no mDNS at all.
+                if (missing && tick % 4 == 0) _sd?.QueryServiceInstances("_clipsync._tcp");
             }
             catch (Exception ex) { Identity.Log($"Discovery: maintenance error: {ex.Message}"); }
         }
@@ -494,6 +536,11 @@ public sealed class Discovery
                     var pc = new PeerConnection(c, _identity, _trust, PeerRole.Client);
                     _peers.Adopt(pc);
                     pc.Start();
+                    // TCP reached it. If the handshake is then refused the
+                    // peer is up and waiting on its user, which is worth
+                    // retrying at the plain interval, not backing off from.
+                    _failures.TryRemove(key, out _);
+                    _notBefore.TryRemove(key, out _);
                     return;
                 }
                 catch (Exception ex)
@@ -507,6 +554,12 @@ public sealed class Discovery
             // loop with the peer already connected is not that — the check
             // at the top of the loop returned before this line.)
             _peers.MarkUnreachable(key);
+            var n = _failures.AddOrUpdate(key, 1, (_, old) => old + 1);
+            // 30 s, 60 s, 120 s … capped at five minutes.
+            var delay = TimeSpan.FromSeconds(Math.Min(MaxBackoff.TotalSeconds,
+                MaintenanceInterval.TotalSeconds * Math.Pow(2, n - 1)));
+            _notBefore[key] = DateTime.UtcNow + delay;
+            Identity.Log($"ConnectAsync: {key[..8]} unreachable {n}×, next attempt in {delay.TotalSeconds:F0} s");
         }
         finally
         {

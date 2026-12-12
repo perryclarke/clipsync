@@ -38,7 +38,6 @@ final class AppCoordinator: ObservableObject {
     let syncPause: SyncPause
 
     @Published var peerList: [Peer] = []
-    @Published var recentItems: [RecentItem] = []
     /// Mirrors of SyncPause / AppSettings state, republished so SwiftUI
     /// redraws. The senders of truth stay in those objects.
     @Published var globalPaused = false
@@ -105,13 +104,13 @@ final class AppCoordinator: ObservableObject {
                                          foreground: foreground.ring, settings: settings)
         self.discovery = Discovery(identity: identity, trustStore: trustStore, peers: peers)
 
+        watcher.hasRecipients = { [peers] in peers.hasRecipients }
+        watcher.recipientsTakePrivateTypes = { [peers] in peers.recipientsTakePrivateTypes }
         watcher.onLocalCopy = { [weak self] item in
             self?.peers.broadcast(item)
-            Task { @MainActor in self?.recentItems.insert(RecentItem(item: item, direction: .outgoing), at: 0) }
         }
         peers.onRemoteItem = { [weak self] item in
             self?.writer.apply(item)
-            Task { @MainActor in self?.recentItems.insert(RecentItem(item: item, direction: .incoming), at: 0) }
         }
         peers.onChange = { [weak self] list in
             Task { @MainActor in self?.peerList = list }
@@ -233,11 +232,4 @@ final class AppCoordinator: ObservableObject {
             NSApp.terminate(nil)
         }
     }
-}
-
-struct RecentItem: Identifiable {
-    let id = UUID()
-    let item: ClipboardItem
-    let direction: Direction
-    enum Direction { case incoming, outgoing }
 }

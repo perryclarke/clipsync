@@ -4,14 +4,11 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using ClipSync.Platform;
 using ClipSync.Platform.Backends;
-using Org.BouncyCastle.Crypto.Generators;
-using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Security;
 
 namespace ClipSync.Security;
 
-/// Device identity: a long-lived P-256 TLS certificate plus an Ed25519
-/// logical key, persisted through an ISecretStore.
+/// Device identity: a long-lived P-256 TLS certificate, persisted through
+/// an ISecretStore.
 ///
 /// Deliberately mirrors the public surface of clipsync-win's Identity —
 /// same namespace, same members — because PeerConnection and PeerRegistry
@@ -29,14 +26,12 @@ public sealed class Identity
     public byte[] Did { get; }
     public string DidHex => Convert.ToHexString(Did).ToLowerInvariant();
     public X509Certificate2 TlsCertificate { get; }
-    public Ed25519PrivateKeyParameters Ed25519Private { get; }
 
     private const string TlsKey = "tls.pfx";
-    private const string EdKey = "ed25519.key";
 
-    private Identity(byte[] did, X509Certificate2 cert, Ed25519PrivateKeyParameters ed)
+    private Identity(byte[] did, X509Certificate2 cert)
     {
-        Did = did; TlsCertificate = cert; Ed25519Private = ed;
+        Did = did; TlsCertificate = cert;
     }
 
     /// Compute the device id exactly as the mac and Windows clients do:
@@ -73,21 +68,10 @@ public sealed class Identity
             store.Save(TlsKey, cert.Export(X509ContentType.Pfx));
         }
 
-        Ed25519PrivateKeyParameters ed;
-        var edRaw = store.Load(EdKey);
-        if (edRaw is not null)
-        {
-            ed = new Ed25519PrivateKeyParameters(edRaw, 0);
-        }
-        else
-        {
-            var gen = new Ed25519KeyPairGenerator();
-            gen.Init(new Ed25519KeyGenerationParameters(new SecureRandom()));
-            ed = (Ed25519PrivateKeyParameters)gen.GenerateKeyPair().Private;
-            store.Save(EdKey, ed.GetEncoded());
-        }
+        // 0.8 also kept an Ed25519 key here that nothing ever used.
+        store.Delete("ed25519.key");
 
-        var id = new Identity(ComputeDid(cert), cert, ed);
+        var id = new Identity(ComputeDid(cert), cert);
         Current = id;
         Log($"Identity loaded: did={id.DidHex} (store={store.Name})");
         return id;

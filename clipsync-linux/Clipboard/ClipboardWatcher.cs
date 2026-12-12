@@ -13,6 +13,12 @@ public sealed class ClipboardWatcher
 {
     public Action<ClipboardItem>? OnLocalCopy;
 
+    /// Whether anyone would be sent a copy made right now. When nobody
+    /// would, the selection is not converted at all: each conversion makes
+    /// the owning app render that target, which for a large image is real
+    /// work done for no one.
+    public Func<bool>? HasRecipients;
+
     private readonly IClipboardBackend _backend;
     private readonly ClipboardWriter _writer;
     private readonly byte[] _localDid;
@@ -43,6 +49,20 @@ public sealed class ClipboardWatcher
             var available = new HashSet<string>(offer.MimeTypes, StringComparer.Ordinal);
             var formats = new List<ClipFormat>();
 
+            // Every exit logs: "no line" must never be the evidence for
+            // anything, because it looks the same as the change never
+            // reaching this method.
+            if (ClipboardFormats.IsConcealed(available, offer.Receive))
+            {
+                Identity.Log("ClipboardWatcher: change is marked as a password-manager secret, not sending");
+                return;
+            }
+            if (HasRecipients is { } any && !any())
+            {
+                Identity.Log("ClipboardWatcher: change has nobody to go to, not reading it");
+                return;
+            }
+
             foreach (var canonical in ClipboardFormats.Wanted)
             {
                 foreach (var target in canonical.SourceTargets)
@@ -60,8 +80,6 @@ public sealed class ClipboardWatcher
                 }
             }
 
-            AddCopiedFiles(offer, available, formats);
-
             if (formats.Count == 0) return;
 
             var item = new ClipboardItem(
@@ -69,7 +87,7 @@ public sealed class ClipboardWatcher
                 _localDid,
                 (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 formats,
-                FirstTextHint(formats));
+                null);
 
             // Loop suppression first: this change may be the echo of our own
             // write coming back through the compositor's selection bridge.
@@ -101,36 +119,5 @@ public sealed class ClipboardWatcher
         {
             Identity.Log($"ClipboardWatcher: {ex.GetType().Name}: {ex.Message}");
         }
-    }
-
-    /// Copied files travel as paths only, one format per file — the shape
-    /// the Windows client produces from StorageItems. No platform transfers
-    /// the contents, and every writer skips these on arrival.
-    private static void AddCopiedFiles(IClipboardOffer offer, HashSet<string> available,
-                                       List<ClipFormat> formats)
-    {
-        if (!available.Contains(ClipboardFormats.UriListTarget)) return;
-
-        var raw = offer.Receive(ClipboardFormats.UriListTarget);
-        if (raw is null || raw.Length == 0) return;
-
-        foreach (var line in Encoding.UTF8.GetString(raw).Split('\n'))
-        {
-            if (ClipboardFormats.PathFromUriListLine(line) is not { } path) continue;
-            var bytes = Encoding.UTF8.GetBytes(path);
-            formats.Add(new ClipFormat(ClipboardFormats.FileUrlMime, (ulong)bytes.Length, bytes, null));
-        }
-    }
-
-    private static string? FirstTextHint(List<ClipFormat> formats)
-    {
-        foreach (var f in formats)
-        {
-            if (!f.Mime.StartsWith("text/", StringComparison.Ordinal)) continue;
-            if (f.Inline is not { } bytes) continue;
-            var s = Encoding.UTF8.GetString(bytes);
-            return s.Length <= 80 ? s : s[..80];
-        }
-        return null;
     }
 }

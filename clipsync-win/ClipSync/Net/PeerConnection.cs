@@ -59,10 +59,27 @@ public sealed class PeerConnection
     private readonly StreamAssembler _assembler = new();
     private readonly object _assemblerLock = new();
 
-    public static readonly string[] LocalCaps = { "text", "image", "files", "rich", "stream" };
+    /// Bumped by every SendItemAsync. An item waiting for the write lock, or
+    /// part-way through streaming, checks it and stops when a newer item has
+    /// been queued: the clipboard has moved on, and finishing the old
+    /// transfer would only spend the link and then overwrite the newer item
+    /// on the far side.
+    private long _sendGeneration;
 
-    private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(20);
-    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(75);
+    public static readonly string[] LocalCaps = { "text", "image", "rich", "stream" };
+
+    /// One ping per 30 s is the only traffic an idle link carries, and the
+    /// only keepalive: TCP keepalive on top of it was a second timer doing
+    /// the same job. The timeout allows three to go missing. A 0.8 peer
+    /// pings every 20 s and times out at 75 s, which these still satisfy.
+    private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(100);
+    /// How long one frame (at most 1 MiB) may take to be accepted by the
+    /// socket before the peer is taken to be gone. Without it a peer that
+    /// stopped reading — asleep, or off the network without a FIN — holds
+    /// the write lock until TCP gives up, which on Linux is about a quarter
+    /// of an hour, with every later item queued behind it.
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(30);
 
     public PeerConnection(TcpClient tcp, Identity identity, TrustStore trust, PeerRole role)
     {
@@ -86,7 +103,6 @@ public sealed class PeerConnection
         try
         {
             Identity.Log($"PeerConnection.Run: role={_role}, remote={_tcp.Client.RemoteEndPoint}");
-            ConfigureKeepAlive(_tcp.Client);
             _ssl = new SslStream(_tcp.GetStream(), leaveInnerStreamOpen: false,
                 userCertificateValidationCallback: ValidatePeer);
 
@@ -140,18 +156,6 @@ public sealed class PeerConnection
         }
     }
 
-    private static void ConfigureKeepAlive(Socket s)
-    {
-        try
-        {
-            s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-            s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
-            s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
-            s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
-        }
-        catch { /* keepalive is best-effort */ }
-    }
-
     private bool ValidatePeer(object? _, X509Certificate? cert, X509Chain? __, SslPolicyErrors ___)
     {
         if (cert is null)
@@ -183,10 +187,24 @@ public sealed class PeerConnection
         await _writeLock.WaitAsync();
         try
         {
-            await _ssl.WriteAsync(frame);
+            await WriteFrameAsync(frame);
             await _ssl.FlushAsync();
         }
+        catch { Close(); throw; }
         finally { _writeLock.Release(); }
+    }
+
+    /// One bounded write. Caller holds the write lock. A cancelled SslStream
+    /// write leaves the stream unusable, so every caller closes on failure.
+    private async Task WriteFrameAsync(ReadOnlyMemory<byte> bytes)
+    {
+        using var cts = new CancellationTokenSource(WriteTimeout);
+        try { await _ssl!.WriteAsync(bytes, cts.Token); }
+        catch (OperationCanceledException)
+        {
+            Identity.Log($"PeerConnection: write stalled for {WriteTimeout.TotalSeconds:F0} s ({_role}), closing");
+            throw;
+        }
     }
 
     /// Put a locally built (all-inline) item on the wire: small formats
@@ -196,31 +214,55 @@ public sealed class PeerConnection
     public async Task SendItemAsync(ClipboardItem item)
     {
         if (_ssl is null || _closed) return;
-        StreamPlanner.Result plan;
-        lock (_assemblerLock) plan = StreamPlanner.Plan(item, PeerStreams, () => _nextStreamId++);
-        foreach (var d in plan.Dropped)
-            Identity.Log($"PeerConnection: dropping {d.Mime} ({d.Size / (1024.0 * 1024.0):F1} MB): {d.Reason}");
-        if (plan.WireItem is null)
-        {
-            Identity.Log("PeerConnection: nothing of the item fits, not sending");
-            return;
-        }
+        var generation = Interlocked.Increment(ref _sendGeneration);
 
         await _writeLock.WaitAsync();
         try
         {
-            await _ssl.WriteAsync(Codec.EncodeClipboardItem(plan.WireItem));
+            if (_closed) return;
+            if (Interlocked.Read(ref _sendGeneration) != generation)
+            {
+                Identity.Log("PeerConnection: item superseded while queued, not sending");
+                return;
+            }
+
+            // Planned under the write lock, so stream ids go on the wire in
+            // the order they were allocated.
+            var plan = StreamPlanner.Plan(item, PeerStreams, () => _nextStreamId++);
+            foreach (var d in plan.Dropped)
+                Identity.Log($"PeerConnection: dropping {d.Mime} ({d.Size / (1024.0 * 1024.0):F1} MB): {d.Reason}");
+            if (plan.WireItem is null)
+            {
+                Identity.Log("PeerConnection: nothing of the item fits, not sending");
+                return;
+            }
+
+            await WriteFrameAsync(Codec.EncodeClipboardItem(plan.WireItem));
             foreach (var st in plan.Streams)
             {
                 Identity.Log($"PeerConnection: streaming {st.Data.Length / (1024.0 * 1024.0):F1} MB as stream {st.StreamId}");
                 for (var off = 0; off < st.Data.Length; off += StreamPlanner.ChunkBytes)
                 {
+                    if (Interlocked.Read(ref _sendGeneration) != generation)
+                    {
+                        Identity.Log($"PeerConnection: abandoning stream {st.StreamId}: a newer item is waiting");
+                        await _ssl.FlushAsync();
+                        return;
+                    }
                     var n = Math.Min(StreamPlanner.ChunkBytes, st.Data.Length - off);
-                    await _ssl.WriteAsync(Codec.EncodeFileChunk(st.StreamId, (ulong)off, st.Data.AsSpan(off, n)));
+                    // Header and payload as two writes, so the payload goes
+                    // from the item's own buffer to the socket uncopied.
+                    await WriteFrameAsync(Codec.EncodeFileChunkHeader(st.StreamId, (ulong)off, n));
+                    await WriteFrameAsync(st.Data.AsMemory(off, n));
                 }
-                await _ssl.WriteAsync(Codec.EncodeFileEnd(st.StreamId, (ulong)st.Data.Length, SHA256.HashData(st.Data)));
+                await WriteFrameAsync(Codec.EncodeFileEnd(st.StreamId, (ulong)st.Data.Length, SHA256.HashData(st.Data)));
             }
             await _ssl.FlushAsync();
+        }
+        catch (Exception ex)
+        {
+            Identity.Log($"PeerConnection: send failed ({_role}): {ex.GetType().Name}");
+            Close();
         }
         finally { _writeLock.Release(); }
     }
@@ -253,7 +295,17 @@ public sealed class PeerConnection
                     Close();
                     return;
                 }
-                await SendAsync(Codec.EncodePing());
+                // Never wait for the write lock here: this loop is what
+                // notices a dead peer, and a write stuck on that peer is
+                // what would be holding the lock. A write in progress is
+                // traffic anyway, so the ping is simply skipped.
+                if (!await _writeLock.WaitAsync(0)) continue;
+                try
+                {
+                    await WriteFrameAsync(Codec.EncodePing());
+                    await _ssl!.FlushAsync();
+                }
+                finally { _writeLock.Release(); }
             }
         }
         catch { Close(); }
@@ -285,6 +337,8 @@ public sealed class PeerConnection
         }
     }
 
+    private static string Clamp(string s) => s.Length <= 64 ? s : s[..64];
+
     private void Handle(CBORObject body)
     {
         var t = Codec.TypeOf(body);
@@ -294,8 +348,12 @@ public sealed class PeerConnection
                 var claimed = body["did"].GetByteString();
                 if (_verifiedDid is null || !claimed.SequenceEqual(_verifiedDid))
                     throw new InvalidDataException("hello DID does not match TLS certificate");
+                // PROTOCOL.md §6.1: a peer speaking another protocol version
+                // is not one whose frames we can interpret.
+                if (!Codec.HelloVersionSupported(body))
+                    throw new InvalidDataException("hello with an unsupported protocol version");
                 PeerDid = _verifiedDid;
-                PeerName = body.ContainsKey("name") ? body["name"].AsString() : null;
+                PeerName = body.ContainsKey("name") ? Clamp(body["name"].AsString()) : null;
                 _peerCaps = Codec.DecodeHelloCaps(body);
                 PeerVersion = Codec.DecodeHelloVersion(body);
                 Identity.Log($"Hello from: name={PeerName}, ver={PeerVersion ?? "?"}, did={Convert.ToHexString(PeerDid).ToLowerInvariant()}");

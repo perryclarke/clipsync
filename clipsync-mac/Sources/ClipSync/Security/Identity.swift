@@ -25,17 +25,14 @@ final class Identity {
     let didHex: String
     let secIdentity: SecIdentity
     let secCertificate: SecCertificate
-    let ed25519Private: Curve25519.Signing.PrivateKey
 
     private init(did: Data,
                  secIdentity: SecIdentity,
-                 cert: SecCertificate,
-                 ed: Curve25519.Signing.PrivateKey) {
+                 cert: SecCertificate) {
         self.did = did
         self.didHex = did.map { String(format: "%02x", $0) }.joined()
         self.secIdentity = secIdentity
         self.secCertificate = cert
-        self.ed25519Private = ed
     }
 
     private static let label = "ClipSync TLS Identity"
@@ -46,8 +43,6 @@ final class Identity {
     /// lookups and must not change for existing installs).
     private static let keyDisplayLabel = "ClipSync device identity"
     private static let keyTag = "com.clipsync.tls.key".data(using: .utf8)!
-    private static let edService = "com.clipsync.identity"
-    private static let edAccount = "clipsync-ed25519"
     private static let certService = "com.clipsync.identity"
     private static let certAccount = "clipsync-tls-cert-der"
 
@@ -105,19 +100,17 @@ final class Identity {
     /// they never touch the secret data, so they don't trigger an auth prompt.
     private static func ensureLabels() {
         ensureKeyLabel()
-        ensureGenericPasswordLabel(account: edAccount)
         ensureGenericPasswordLabel(account: certAccount)
     }
 
-    /// Set a friendly `kSecAttrLabel` on a generic-password item (the raw
-    /// Ed25519 key or the stashed cert DER). Without a label macOS shows the
+    /// Set a friendly `kSecAttrLabel` on a generic-password item (the stashed cert DER). Without a label macOS shows the
     /// service name (`com.clipsync.identity`) in the access prompt. Reads the
     /// current label first and only writes when it differs, so launches stay
     /// silent once migrated.
     private static func ensureGenericPasswordLabel(account: String) {
         let read: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: edService,
+            kSecAttrService as String: certService,
             kSecAttrAccount as String: account,
             kSecReturnAttributes as String: true,
         ]
@@ -128,7 +121,7 @@ final class Identity {
 
         let match: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: edService,
+            kSecAttrService as String: certService,
             kSecAttrAccount as String: account,
         ]
         let update: [String: Any] = [kSecAttrLabel as String: keyDisplayLabel]
@@ -174,26 +167,9 @@ final class Identity {
     // MARK: - Load
 
     private static func tryLoad() -> Identity? {
-        guard let ed = loadEd25519() else { return nil }
-        guard let (secIdentity, secCert) = loadSecIdentity() else { return nil }
-        let did = TrustStore.spkiSha256(of: secCert)
-        return Identity(did: did, secIdentity: secIdentity, cert: secCert, ed: ed)
-    }
-
-    private static func loadEd25519() -> Curve25519.Signing.PrivateKey? {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: edService,
-            kSecAttrAccount as String: edAccount,
-            kSecReturnData as String: true
-        ]
-        var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data,
-              let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: data) else {
-            return nil
-        }
-        return key
+        guard let (secIdentity, secCert) = loadSecIdentity(),
+              let did = TrustStore.spkiSha256(of: secCert) else { return nil }
+        return Identity(did: did, secIdentity: secIdentity, cert: secCert)
     }
 
     private static func loadSecIdentity() -> (SecIdentity, SecCertificate)? {
@@ -250,15 +226,11 @@ final class Identity {
     // MARK: - Create
 
     private static func create() -> Identity {
-        let ed = loadEd25519() ?? {
-            let fresh = Curve25519.Signing.PrivateKey()
-            storeEd25519(fresh)
-            return fresh
-        }()
-
         let (secIdentity, secCert) = createKeychainIdentity()
-        let did = TrustStore.spkiSha256(of: secCert)
-        return Identity(did: did, secIdentity: secIdentity, cert: secCert, ed: ed)
+        guard let did = TrustStore.spkiSha256(of: secCert) else {
+            fatalError("ClipSync: could not read the public key of the identity just created")
+        }
+        return Identity(did: did, secIdentity: secIdentity, cert: secCert)
     }
 
     private static func storeCertDER(_ der: Data) {
@@ -288,19 +260,6 @@ final class Identity {
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
               let data = out as? Data else { return nil }
         return data
-    }
-
-    private static func storeEd25519(_ key: Curve25519.Signing.PrivateKey) {
-        let add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: edService,
-            kSecAttrAccount as String: edAccount,
-            kSecAttrLabel as String: keyDisplayLabel,
-            kSecValueData as String: key.rawRepresentation,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
-        ]
-        SecItemDelete(add as CFDictionary)
-        SecItemAdd(add as CFDictionary, nil)
     }
 
     private static func lookupPermanentKey() -> SecKey? {

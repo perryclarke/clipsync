@@ -14,6 +14,16 @@ final class Discovery {
     /// Peers we currently have an in-flight connect attempt to, so the
     /// browse handler and the reconnect timer don't double-dial.
     private var connecting: Set<String> = []
+    /// Consecutive connect attempts that never reached each peer, and when
+    /// the next is due. A trusted machine that is switched off would
+    /// otherwise be dialled every tick for as long as it stayed advertised
+    /// in a stale cache. Cleared by a connection or by fresh evidence from
+    /// the browser.
+    private var failures: [String: Int] = [:]
+    private var notBefore: [String: Date] = [:]
+
+    private static let reconnectInterval: TimeInterval = 30
+    private static let maxBackoff: TimeInterval = 300
 
     /// Fired for every diagnostic event so the UI (and NSLog) can
     /// surface what discovery is actually doing.
@@ -43,9 +53,12 @@ final class Discovery {
         // Re-process the current browse results periodically: a connect
         // that failed (or a link that dropped) is otherwise never retried,
         // because browseResultsChanged only fires when the set changes.
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: Self.reconnectInterval, repeats: true) { [weak self] _ in
             self?.reconnectTick()
         }
+        t.tolerance = 10
+        RunLoop.main.add(t, forMode: .common)
+        reconnectTimer = t
     }
 
     private func log(_ s: String) {
@@ -54,10 +67,19 @@ final class Discovery {
     }
 
     private func reconnectTick() {
-        guard let results = browser?.browseResults, !results.isEmpty else { return }
+        guard let results = browser?.browseResults else { return }
+        peers.prunePending(advertised: advertisedDids(results))
         for result in results {
-            handleResult(result)
+            handleResult(result, fresh: false)
         }
+    }
+
+    private func advertisedDids(_ results: Set<NWBrowser.Result>) -> Set<String> {
+        var out = Set<String>()
+        for r in results {
+            if case let .bonjour(txt) = r.metadata, let did = txt["did"] { out.insert(did.lowercased()) }
+        }
+        return out
     }
 
     private func startListener() {
@@ -80,7 +102,7 @@ final class Discovery {
             "v": "1",
             "did": identity.didHex,
             "name": Host.current().localizedName ?? "Mac",
-            "caps": "text,image,files,rich,stream",
+            "caps": PeerConnection.localCaps.joined(separator: ","),
             "pend": trustStore.isEmpty ? "1" : "0"
         ]
         let txt = NWTXTRecord(txtDict)
@@ -127,8 +149,11 @@ final class Discovery {
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
             self.log("browse results: \(results.count)")
+            self.peers.prunePending(advertised: self.advertisedDids(results))
             for result in results {
-                self.handleResult(result)
+                // The set changed, which is news: whatever we concluded
+                // about a peer being unreachable is out of date.
+                self.handleResult(result, fresh: true)
             }
         }
         b.start(queue: .main)
@@ -136,7 +161,7 @@ final class Discovery {
         log("browser started")
     }
 
-    private func handleResult(_ result: NWBrowser.Result) {
+    private func handleResult(_ result: NWBrowser.Result, fresh: Bool) {
         let endpoint = result.endpoint
         var serviceName = "?"
         if case let .service(name, _, _, _) = endpoint { serviceName = name }
@@ -144,11 +169,14 @@ final class Discovery {
         var didHex: String? = nil
         var peerName = serviceName
         if case let .bonjour(txt) = result.metadata {
-            didHex = txt["did"]
+            // PROTOCOL.md §3: ignore records whose `v` is not understood.
+            guard txt["v"] == String(Codec.protocolVersion) else { return }
+            didHex = txt["did"]?.lowercased()
             if let n = txt["name"] { peerName = n }
         }
 
-        guard let peerDid = didHex else { return }
+        guard let peerDid = didHex, peerDid.count == 64,
+              peerDid.allSatisfy({ $0.isHexDigit }) else { return }
         if peerDid == identity.didHex { return }    // self
 
         if trustStore.contains(hex: peerDid) {
@@ -157,11 +185,26 @@ final class Discovery {
                 // connect resolves, so a known peer isn't invisible while
                 // it links up.
                 peers.noteLooking(name: peerName, didHex: peerDid)
+                if fresh {
+                    failures.removeValue(forKey: peerDid)
+                    notBefore.removeValue(forKey: peerDid)
+                } else if let due = notBefore[peerDid], Date() < due {
+                    return
+                }
                 connect(to: endpoint, didHex: peerDid)
             }
         } else {
             peers.notePending(name: peerName, didHex: peerDid, endpoint: endpoint)
         }
+    }
+
+    private func backOff(_ didHex: String) {
+        let n = (failures[didHex] ?? 0) + 1
+        failures[didHex] = n
+        // 30 s, 60 s, 120 s … capped at five minutes.
+        let delay = min(Self.maxBackoff, Self.reconnectInterval * pow(2, Double(n - 1)))
+        notBefore[didHex] = Date().addingTimeInterval(delay)
+        log("\(didHex.prefix(8)) unreachable \(n)×, next attempt in \(Int(delay)) s")
     }
 
     private func connect(to endpoint: NWEndpoint, didHex: String) {
@@ -184,6 +227,8 @@ final class Discovery {
         let registryReady = pc.onReady
         pc.onReady = { [weak self] in
             self?.connecting.remove(didHex)
+            self?.failures.removeValue(forKey: didHex)
+            self?.notBefore.removeValue(forKey: didHex)
             registryReady?()
         }
         let registryClose = pc.onClose
@@ -193,7 +238,17 @@ final class Discovery {
             // handshake never reached the peer — evidence it is off, so the
             // registry stops showing "Looking…". A live link that later
             // drops (becameReady == true) is a normal disconnect, not this.
-            if !pc.becameReady { self?.peers.markUnreachable(didHex: didHex) }
+            if !pc.becameReady {
+                if pc.refusedByPeer {
+                    // It answered and said no: it is up, and waiting on its
+                    // user to trust us. Keep knocking at the plain interval
+                    // so the link forms soon after they do.
+                    self?.log("\(didHex.prefix(8)) is up but has not trusted this device yet")
+                } else {
+                    self?.peers.markUnreachable(didHex: didHex)
+                    self?.backOff(didHex)
+                }
+            }
             registryClose?()
         }
         pc.start()

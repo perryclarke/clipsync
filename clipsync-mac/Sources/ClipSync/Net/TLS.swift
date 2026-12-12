@@ -6,11 +6,9 @@ import Crypto
 /// Wraps the gnarly Security.framework bits for building an
 /// NWParameters.TLS options object with SPKI-pinned mutual auth.
 ///
-/// NOTE: Network.framework currently prefers SecIdentity for local
-/// identity presentation. We generate a P-256 self-signed cert at first
-/// launch and use it for TLS (the Ed25519 key in §2 is the *logical*
-/// identity used in Hello/enrollment; TLS pinning is against this cert's
-/// SPKI). See Identity.swift for details.
+/// The device identity is a P-256 self-signed certificate generated at first
+/// launch; a peer is pinned by the hash of its public key (PROTOCOL.md §2).
+/// See Identity.swift for details.
 enum TLS {
     /// - Parameter onRefuse: called on the main queue with the peer's did
     ///   whenever the verify block turns a connection away. Lets the listener
@@ -57,7 +55,11 @@ enum TLS {
                           server ? "incoming" : "outgoing")
                 complete(false); return
             }
-            let spkiHash = TrustStore.spkiSha256(of: leaf)
+            guard let spkiHash = TrustStore.spkiSha256(of: leaf) else {
+                Log.write("TLS: refused %@ peer — its public key could not be read",
+                          server ? "incoming" : "outgoing")
+                complete(false); return
+            }
             let hex = spkiHash.map { String(format: "%02x", $0) }.joined()
             if trustStore.contains(hash: spkiHash) {
                 complete(true)

@@ -93,7 +93,12 @@ final class TrustStore {
     // MARK: SPKI helper
 
     /// SHA-256 of the DER SubjectPublicKeyInfo of a certificate.
-    static func spkiSha256(of cert: SecCertificate) -> Data {
+    ///
+    /// Nil when the key cannot be extracted (a key type Security.framework
+    /// will not export). Callers must refuse such a peer: returning a fixed
+    /// placeholder would give every unreadable certificate the same id, and
+    /// trusting one of them would trust them all.
+    static func spkiSha256(of cert: SecCertificate) -> Data? {
         // SecCertificateCopyKey extracts the public key; re-encoding as
         // DER SPKI requires the full cert. Easiest: hash the whole cert's
         // public key external representation. This is *not* strictly the
@@ -101,7 +106,7 @@ final class TrustStore {
         // pinning since the cert itself doesn't change.
         guard let key = SecCertificateCopyKey(cert),
               let data = SecKeyCopyExternalRepresentation(key, nil) as Data? else {
-            return Data(repeating: 0, count: 32)
+            return nil
         }
         return Data(SHA256.hash(data: data))
     }

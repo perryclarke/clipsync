@@ -52,17 +52,17 @@ enum MessageType: UInt8 {
     case ping = 8
     case pong = 9
     case protocolError = 10
-    // enrollment
-    case enrollSalt = 128
-    case enrollConfirmA = 129
-    case enrollConfirmB = 130
-    case enrollIdentity = 131
+    // 3, 4, 7 and 10 are reserved and unimplemented; 128–131 were reserved
+    // for an enrollment that was never built. See PROTOCOL.md.
 }
 
 enum CodecError: Error { case invalid, oversize, unknownType }
 
 enum Codec {
     static let maxFrameSize = 16 * 1024 * 1024
+    /// PROTOCOL.md §11. Carried in the Hello and the TXT record; a peer on
+    /// any other value is not connected to.
+    static let protocolVersion: UInt64 = 1
 
     static func encode(_ m: [CBOR: CBOR]) -> Data {
         let bytes = CBOR.map(m).encode()
@@ -76,7 +76,7 @@ enum Codec {
     static func encodeHello(did: Data, name: String, caps: [String], ver: String) -> Data {
         encode([
             "t": .unsignedInt(UInt64(MessageType.hello.rawValue)),
-            "v": .unsignedInt(1),
+            "v": .unsignedInt(protocolVersion),
             "did": .byteString(Array(did)),
             "name": .utf8String(name),
             "caps": .array(caps.map { .utf8String($0) }),
@@ -116,7 +116,7 @@ enum Codec {
         return encode(top)
     }
 
-    static func encodeFileChunk(streamId: UInt64, offset: UInt64, data: Data) -> Data {
+    static func encodeFileChunk<D: DataProtocol>(streamId: UInt64, offset: UInt64, data: D) -> Data {
         encode([
             "t": .unsignedInt(UInt64(MessageType.fileChunk.rawValue)),
             "stream_id": .unsignedInt(streamId),
@@ -172,7 +172,9 @@ enum Codec {
     static func messageType(_ cbor: CBOR) -> MessageType? {
         guard case let .map(m) = cbor,
               case let .unsignedInt(raw)? = m["t"],
-              let t = MessageType(rawValue: UInt8(truncatingIfNeeded: raw)) else { return nil }
+              // Not truncated: type 257 must be unknown, not a Hello.
+              let byte = UInt8(exactly: raw),
+              let t = MessageType(rawValue: byte) else { return nil }
         return t
     }
 
