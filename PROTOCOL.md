@@ -1,66 +1,84 @@
 # ClipSync Wire Protocol v1
 
-Source of truth for every ClipSync implementation. Both the macOS and
-Windows apps, and any future Linux port, MUST conform to this document.
+Source of truth for every ClipSync implementation. The macOS, Windows and
+Linux clients MUST conform to this document. Where it and the code
+disagree, that is a bug in one of them; until 1.0 several sections here
+described a design that was never built, and they have been rewritten to
+say what the clients do.
 
 ## 1. Goals
 
-1. Mirror clipboard activity between N peers on the same IPv6 subnet.
+1. Mirror clipboard activity between N peers on the same LAN.
 2. Zero cloud; discovery via mDNS only.
 3. Confidentiality and authenticity against any device that has not been
-   explicitly enrolled (pinned identity, mTLS 1.3).
-4. One-time PIN enrollment; persistent trust thereafter.
-5. Transparent to text, images, files, and arbitrary clipboard MIME data.
+   explicitly trusted (pinned identity, mutual TLS 1.3).
+4. Trust is given once per device pair and remembered.
+5. Carry text, rich text and images. File contents are not carried.
 
 ## 2. Identity
 
-Each installation generates a long-lived **Ed25519** signing key on first
-launch. The key is stored in the OS secure store (Keychain / DPAPI).
+Each installation generates a long-lived **ECDSA P-256** key pair and a
+self-signed X.509 certificate for it on first launch. The private key is
+kept in the OS store (Keychain on macOS, a DPAPI-protected file on
+Windows, an owner-only file on Linux).
 
-The **device_id** is the lowercase hex of the SHA-256 of the SPKI of the
-device's self-signed certificate (see §4). The SPKI hash is also what
-peers pin.
+The **device id** (`did`) is the SHA-256 of the certificate's public key as
+the raw **X9.63 uncompressed point** (65 bytes: `04 || X || Y`). It is
+*not* the hash of the DER SubjectPublicKeyInfo, which wraps that point in
+an AlgorithmIdentifier and hashes to a different value. In text (TXT
+records, settings, logs) it is 64 lowercase hex characters; in frames it
+is the 32 raw bytes.
 
-A device also has a human **name** (default: hostname) that is shown in
-UIs. It is advertised but never trusted for authorisation.
+A device also has a human **name** (default: hostname). It is advertised
+and shown in UIs but is never authenticated and never used for
+authorisation. Receivers clamp it to 64 characters.
 
 ## 3. Discovery (mDNS / DNS-SD)
 
 Service type: `_clipsync._tcp.local.`
-Port: any ephemeral TCP port the device binds to on IPv6.
-Address records: AAAA only. IPv4 is not supported.
+Port: any ephemeral TCP port. The listener is dual-stack; peers are dialled
+on whichever advertised address answers, IPv6 or IPv4.
 
 TXT record keys (UTF-8, `key=value`):
 
-| Key      | Required | Meaning                                       |
-|----------|----------|-----------------------------------------------|
-| `v`      | yes      | Protocol version. `1` for this spec.          |
-| `did`    | yes      | Device id (SPKI SHA-256 hex, 64 chars).       |
-| `name`   | yes      | Display name, percent-encoded UTF-8.          |
-| `caps`   | yes      | Comma list: `text,image,files,rich`.          |
-| `pend`   | no       | `1` if device is not yet enrolled anywhere.   |
+| Key      | Required | Meaning                                              |
+|----------|----------|------------------------------------------------------|
+| `v`      | yes      | Protocol version. `1` for this spec.                 |
+| `did`    | yes      | Device id, 64 lowercase hex characters.              |
+| `name`   | yes      | Display name.                                        |
+| `caps`   | yes      | Comma list of capabilities. Informational: the Hello's `caps` (§6.1) are what gate features. |
+| `pend`   | no       | `1` if the device trusts nobody yet. Informational.  |
 
-Browsers MUST ignore records whose `v` is not understood.
+Browsers MUST ignore records whose `v` is not understood, and records
+whose `did` is not 64 hex characters.
+
+Everything in a TXT record is unauthenticated. A `did` learned here says
+where to dial; who answered is established only by the TLS handshake
+(§4).
+
+A client SHOULD NOT dial a peer it cannot reach on a fixed short interval
+for ever. The shipping clients double the interval after each attempt
+that fails to reach the peer, up to five minutes, and reset it on a fresh
+advertisement. A peer that was reached but refused the handshake (it has
+not trusted us yet) is retried at the plain interval.
 
 ## 4. Transport
 
-TCP over IPv6, wrapped in **TLS 1.3** with **mutual authentication**.
-Both endpoints present a self-signed X.509 certificate whose SubjectPublicKeyInfo
-carries the device's Ed25519 public key. The CN and SAN are `clipsync-<did>.local`.
+TCP wrapped in **TLS 1.3** with **mutual authentication**. Both endpoints
+present their self-signed certificate (§2). No downgrade to TLS 1.2.
 
 Verification:
 
-1. The normal PKI chain is ignored — there is no CA.
-2. The peer's **SPKI SHA-256** MUST be in the receiver's trusted-peers
-   store. If the hash is not present, and the peer is not currently in
-   the enrollment-pending state for this side, the connection is closed
-   immediately with TLS `unknown_ca` and no frames are sent.
+1. The PKI chain, names and validity dates are ignored; there is no CA.
+2. Each side computes the `did` of the certificate the other presented.
+   If it is not in the local trust store the handshake is refused and no
+   frames are exchanged. If the key cannot be read the peer is refused.
+3. The `did` computed from the certificate is the peer's identity for the
+   life of the connection. Nothing a peer says in a frame changes it.
 
-Cipher suites: whatever the TLS library's default TLS 1.3 set is
-(`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
-`TLS_CHACHA20_POLY1305_SHA256`). No downgrade to TLS 1.2.
-
-TCP keepalive is enabled, 30 s idle.
+When both sides dial each other at once, each keeps the connection in
+which the device with the lexicographically lower `did` hex is the TLS
+client, and closes the other.
 
 ## 5. Framing
 
@@ -82,20 +100,18 @@ Core Deterministic Encoding).
 
 ## 6. Messages
 
-Common field convention: every ClipboardItem/FileChunk carries `seq`, a
-monotonically-increasing per-sender uint64. Receivers dedupe by
-`(origin_did, seq)`.
+Receivers MUST ignore unknown map keys.
 
 ### 6.1 Hello  (`t = 1`)
 
-Exchanged immediately after TLS handshake, before anything else. Closes
-the connection with `ProtocolError` on mismatch.
+Sent by each side immediately after the TLS handshake. A receiver closes
+the connection if `v` is absent or not `1`.
 
 ```
 {
   t: 1,
   v: 1,                // protocol version
-  did: bstr (32),      // raw SHA-256, not hex
+  did: bstr (32),      // raw, not hex; informational (§4 rule 3)
   name: tstr,
   caps: [tstr, ...],
   ver: tstr            // app version, e.g. "0.7.1" (optional, ≥ 0.7.1)
@@ -107,11 +123,24 @@ the peer UI so a version mismatch between machines is visible from
 either end. Feature gating stays on `caps`, never on `ver`. Receivers
 MUST accept a Hello without it (any pre-0.7.1 peer).
 
-Capabilities are free-form strings. Defined so far: `text`, `image`,
-`files`, `rich`, and `stream` — the peer reassembles `FileChunk` /
-`FileEnd` (§6.5–6.6). A sender MUST NOT stream to a peer that did not
-advertise `stream`; it drops formats over the inline limit instead
-(§10). Peers before 0.7 do not advertise it.
+The `did` here must match the certificate's; the Windows and Linux clients
+close the connection if it does not, the Mac logs it. Either way the
+certificate's `did` is the one acted on.
+
+Capabilities are free-form strings; unknown ones are ignored. Those that
+change behaviour:
+
+- `stream`: the peer reassembles `FileChunk` / `FileEnd` (§6.5–6.6). A
+  sender MUST NOT stream to a peer that did not advertise it; it drops
+  formats over the inline limit instead (§10).
+- `uti`: the peer can use macOS-private pasteboard types, carried as
+  `application/x-uti;<uti>`. Only Macs advertise it. A sender MUST NOT
+  send such formats to a peer without it: no other platform can use
+  them, and they are often the bulk of an item.
+
+`text`, `image` and `rich` are advertised by every client and gate
+nothing. `files` was advertised by 0.8 and meant only that a copied
+file's path was sent (§6.2).
 
 ### 6.2 ClipboardItem  (`t = 2`)
 
@@ -121,7 +150,7 @@ its local clipboard changes.
 ```
 {
   t: 2,
-  seq: uint,
+  seq: uint,               // per-sender counter, restarts at 1 each launch
   origin_did: bstr(32),
   ts_ms: uint,             // unix ms at origin
   formats: [
@@ -132,9 +161,41 @@ its local clipboard changes.
       stream_id: uint?     // present iff size > 65536
     }, ...
   ],
-  hint: tstr?              // optional free-text preview for UI
+  hint: tstr?              // deprecated, see below
 }
 ```
+
+`seq` and `ts_ms` are informational. Receivers do not deduplicate or
+order by them.
+
+`hint` carried the first 80 characters of the text. Nothing displayed it,
+and it was a second copy of the content, so 1.0 clients no longer send
+it. Receivers ignore it.
+
+Formats are identified by MIME type:
+
+| `mime`                        | Content                                  |
+|-------------------------------|------------------------------------------|
+| `text/plain;charset=utf-8`    | UTF-8 text                               |
+| `text/html`                   | The HTML markup itself, UTF-8. Not the Windows CF_HTML wrapper with its offset header; a Windows client unwraps on send and wraps on receive. |
+| `text/rtf`                    | RTF                                      |
+| `image/png`, `image/jpeg`     | The encoded image file. A client whose clipboard holds another encoding (BMP, TIFF) converts to PNG before sending. |
+| `application/x-uti;<uti>`     | A macOS pasteboard type with no portable equivalent, sent only to `uti` peers. |
+
+Receivers skip formats they cannot place on their clipboard.
+`application/x-file-url` (a copied file's path, with no contents) was
+sent by 0.8 clients; it is no longer sent and is skipped on receipt.
+
+A sender SHOULD send one representation of each piece of content, not
+every alias its clipboard offers for it.
+
+**What is not sent.** A clipboard change that its owner has marked as
+secret or transient is not sent at all: on macOS the
+`org.nspasteboard.ConcealedType`, `TransientType` and `AutoGeneratedType`
+pasteboard types; on Windows the
+`ExcludeClipboardContentFromMonitorProcessing` format, or
+`CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` set to 0; on
+Linux the `x-kde-passwordManagerHint` target with the value `secret`.
 
 At most one of `inline` / `stream_id` per format. A format with
 `stream_id` tells the receiver to expect matching `FileChunk` frames
@@ -194,6 +255,10 @@ receiver has already accepted; a receiver drops the whole pending item on
 any gap, repeat, or overrun of the declared `size`. `stream_id` values are
 per connection and never reused within it.
 
+A sender that has a newer item to send MAY abandon a stream part-way and
+send the newer `ClipboardItem` instead; it simply stops sending chunks.
+Other frame types (`Ping`, `Pong`) may appear between chunks.
+
 A receiver holds at most one pending (streamed, incomplete) item per
 connection. A new `ClipboardItem` with `stream_id` formats replaces an
 incomplete one — the sender is sequential, so the older item is stale. A
@@ -216,93 +281,71 @@ aborts the whole ClipboardItem.
 
 ### 6.7 Ack  (`t = 7`)
 
-```
-{ t: 7, seq: uint }
-```
-
-Optional — used by the UI to show "delivered" state. Protocol does not
-require it.
+**Reserved, not implemented.** The number is kept so it is never reused.
 
 ### 6.8 Ping / Pong  (`t = 8`, `t = 9`)
 
-Keepalive ping:  `{ t: 8, nonce: uint }`
-Pong response:   `{ t: 9, nonce: uint }`
+```
+{ t: 8 }      // Ping
+{ t: 9 }      // Pong
+```
 
-Sent every 20 s idle. Two missed pongs closes the connection.
+A receiver answers every `Ping` with a `Pong`. Any received frame counts
+as proof of life. A client sends a `Ping` every 30 s (it may skip one
+while it is mid-way through sending something else), and closes a connection on which it has received nothing for 100 s.
+(0.8 clients used 20 s and 75 s; the two interoperate.) This is the only
+keepalive; TCP keepalive is not relied on.
+
+A sender MUST bound how long a single frame may wait on the socket (the
+shipping clients use 30 s) and close the connection when that is
+exceeded, so a peer that stopped reading cannot hold items queued behind
+it.
 
 ### 6.9 ProtocolError  (`t = 10`)
 
-```
-{ t: 10, code: uint, msg: tstr? }
-```
+**Reserved, not implemented.** A client that cannot continue closes the
+connection.
 
-Sent immediately before the sender closes the connection. Codes:
+## 7. Trust
 
-| Code | Meaning                          |
-|------|----------------------------------|
-| 1    | Version mismatch                 |
-| 2    | Untrusted peer                   |
-| 3    | Bad framing / CBOR error         |
-| 4    | Oversize frame                   |
-| 5    | Hash mismatch                    |
-| 6    | Timeout                          |
-| 7    | Internal error                   |
+Trust is two-sided trust-on-first-use. There is no enrollment exchange on
+the wire in this version.
 
-## 7. Enrollment (SPAKE2 PIN pairing)
+1. A device that is seen advertising (§3), or that dials us and is
+   refused (§4), is shown to the user as untrusted, by its advertised name
+   or, failing that, the first 8 hex characters of its `did`.
+2. The user chooses to trust it. Its `did` is added to the persistent
+   trust store.
+3. The connection succeeds once both devices have done this for each
+   other. Until then the first to trust keeps dialling and being refused.
 
-Performed once per device pair. Runs on a **separate** TCP connection on
-the same port with TLS **disabled** — the exchange is self-protecting via
-PAKE and exchanges long-term identities over an authenticated channel.
+Both the name and the appearance of a row are under the control of
+whoever is on the network, so a client MUST bound the number of untrusted
+devices it tracks and SHOULD drop one whose advertisement is withdrawn.
 
-Preconditions: the joining device advertises itself with `pend=1` in its
-TXT record. An already-trusted device's UI lists such devices and lets
-the user click *Pair*.
-
-Steps:
-
-1. Trusted device generates and displays a 6-digit PIN (`000000`–`999999`,
-   uniformly random). It opens a raw TCP connection to the pending device
-   on its advertised port and sends:
-   ```
-   framed CBOR: { t: 128, salt: bstr(16) }
-   ```
-   The pending device rejects any non-enrollment frame until enrollment
-   has either succeeded or the socket closes.
-
-2. Both sides run **SPAKE2** (RFC 9383) with:
-   - password = PIN string bytes,
-   - identityA = trusted device's `did`, identityB = pending device's `did`,
-   - `salt` as a context-binding AAD.
-   Curve: **edwards25519**. Hash: SHA-256.
-
-3. Derive a 32-byte session key `K`. Both sides derive confirm tags
-   `cA = HMAC(K, "clipsync-confirm-A")` and `cB = HMAC(K, "clipsync-confirm-B")`
-   and exchange them in messages `t = 129` and `t = 130`. On mismatch both
-   sides abort and the PIN is burned.
-
-4. Each side then sends:
-   ```
-   { t: 131, cert: bstr, did: bstr(32), name: tstr }
-   ```
-   encrypted with `AES-256-GCM` keyed by `K` (nonce = 12 zero bytes; safe
-   because `K` is used for exactly one message in each direction).
-   `cert` is the peer's self-signed X.509 DER.
-
-5. Both sides persist each other's `did`, pinned SPKI hash, and display
-   name into their trust stores, then close the enrollment connection.
-
-6. From now on, normal §4 mTLS connections between the two devices
-   succeed and clipboard sync begins.
-
-Failure of any step abandons the PIN; the user must start over.
+Message types 128 to 131 were reserved for a PIN enrollment that was
+never implemented. They are not used and must not be reused.
 
 ## 8. Loop prevention
 
-When a device writes a remote `ClipboardItem` to its own clipboard, it
-records `H = SHA-256(canonical_item_bytes)` in a short-lived set (TTL
-5 s). The local watcher fires from the OS, computes the same hash over
-the new clipboard content, and if the hash is in the set it does NOT
-rebroadcast.
+A device that writes a remote `ClipboardItem` to its own clipboard must
+not send that change on as if the user had copied it. Two mechanisms, the
+first of which is the one relied on:
+
+1. **A marker.** The writer adds a private, empty format to what it puts
+   on the clipboard (`com.clipsync.remote-write` on macOS,
+   `ClipSync.RemoteWrite` on Windows; on X11 the writer owns the
+   selection, which serves the same purpose). A watcher that sees the
+   marker does not read or send the change. A client MUST NOT accept the
+   marker, or any §6.2 "not sent" type, as a format from a peer.
+2. **A hash.** The writer also records `H = SHA-256` over the item's
+   formats sorted by MIME, each as `mime || 0x00 || bytes || 0xFF`, in a
+   set with a 5 s lifetime; a watcher drops a change whose hash is in the
+   set. This catches a clipboard manager that re-publishes the item
+   without the marker. Because a writer skips formats it cannot hold, it
+   records the hash of what it actually wrote as well as the hash of what
+   arrived. The hash alone is not sufficient: a platform may hand content
+   back in a different encoding from the one written.
 
 Additionally, every outgoing `ClipboardItem` carries `origin_did` set to
 the **original** origin, not the forwarder. Peers that receive an item
@@ -311,8 +354,8 @@ whose `origin_did` equals their own `did` MUST drop it.
 ## 9. Multi-peer fanout
 
 Each device maintains one open mTLS connection per trusted online peer.
-On a local copy event it writes the same `ClipboardItem` frame to each
-connection. There is no relaying: if A ↔ B and A ↔ C but B cannot see C,
+On a local copy event it sends the item to each connection, filtered by
+that peer's capabilities (§6.1, §10). There is no relaying: if A ↔ B and A ↔ C but B cannot see C,
 items copied on A reach both B and C, but items copied on B never reach
 C. This is intentional — minimal complexity and matches the
 "everything on the subnet" mental model.
