@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using ClipSync.Net;
 using ClipSync.Platform;
@@ -18,6 +19,10 @@ public sealed class ClipboardWatcher
     /// the owning app render that target, which for a large image is real
     /// work done for no one.
     public Func<bool>? HasRecipients;
+
+    /// Whether any recipient would save a copied file. When none would the
+    /// files are not read.
+    public Func<bool>? RecipientsTakeFiles;
 
     private readonly IClipboardBackend _backend;
     private readonly ClipboardWriter _writer;
@@ -77,8 +82,29 @@ public sealed class ClipboardWatcher
                 return;
             }
 
+            // Copied files: their contents travel, and nothing else of the
+            // selection does (a file manager also offers the paths as text,
+            // which would only overwrite the files on the far clipboard).
+            if (!policy.TextOnly && available.Contains(ClipboardFormats.UriListTarget)
+                && (RecipientsTakeFiles?.Invoke() ?? true)
+                && offer.Receive(ClipboardFormats.UriListTarget) is { Length: > 0 } uriList)
+            {
+                var paths = Encoding.UTF8.GetString(uriList).Split('\n')
+                    .Select(ClipboardFormats.PathFromUriListLine).OfType<string>().ToList();
+                var skipped = new List<FileTransfer.Skipped>();
+                formats.AddRange(FileTransfer.Read(paths, policy.MaxItemBytes, skipped));
+                // Never the names: a file name is content.
+                foreach (var s in skipped) Identity.Log($"ClipboardWatcher: a copied file was not sent ({s.Reason})");
+                if (paths.Count > 0 && formats.Count == 0)
+                {
+                    Identity.Log("ClipboardWatcher: none of the copied files could be sent");
+                    return;
+                }
+            }
+
             foreach (var canonical in ClipboardFormats.Wanted)
             {
+                if (formats.Count > 0 && FileFormats.IsFile(formats[0].Mime)) break;
                 // "Sync text only": plain text, not even its rich siblings.
                 if (policy.TextOnly && canonical != ClipboardFormats.Wanted[0]) break;
                 foreach (var target in canonical.SourceTargets)

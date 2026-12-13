@@ -160,6 +160,14 @@ final class PeerRegistry {
         }
     }
 
+    /// Whether any recipient would save a copied file. When none would, the
+    /// watcher does not read the files at all.
+    var recipientsTakeFiles: Bool {
+        connections.contains {
+            $0.value.syncAllowed && (shouldSyncWith?($0.key) ?? true) && $0.value.peerCaps.contains("file")
+        }
+    }
+
     func notePending(name: String, didHex: String?, endpoint: NWEndpoint) {
         guard let didHex, connections[didHex] == nil else { return }
         let peer = Peer(didHex: didHex, name: String(name.prefix(64)), state: .pending)

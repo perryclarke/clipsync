@@ -12,7 +12,31 @@ final class PasteboardWriter {
     private var recentWrites: [(hash: Data, expiry: Date)] = []
     private let lock = NSLock()
 
+    /// Where received files are saved: `ClipSync` inside Downloads.
+    var filesDirectory: URL = {
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        return downloads.appendingPathComponent("ClipSync", isDirectory: true)
+    }()
+
+    /// Received files are saved, then put on the pasteboard as files, so
+    /// Paste in Finder drops them wherever the user is.
+    private func applyFiles(_ item: ClipboardItem) {
+        let urls = FileTransfer.save(item, to: filesDirectory)
+        guard !urls.isEmpty else {
+            Log.write("PasteboardWriter: no file in item seq=%llu could be saved", item.seq)
+            return
+        }
+        let marker = NSPasteboardItem()
+        marker.setData(Data(), forType: NSPasteboard.PasteboardType(FormatSelection.markerType))
+        pasteboard.clearContents()
+        pasteboard.writeObjects(urls.map { $0 as NSURL } + [marker])
+        Log.write("PasteboardWriter: saved %d file(s) from item seq=%llu and put them on the pasteboard",
+                  urls.count, item.seq)
+    }
+
     func apply(_ item: ClipboardItem) {
+        if item.hasFiles { applyFiles(item); return }
         let pbItem = NSPasteboardItem()
         var written = 0
         for f in item.formats {

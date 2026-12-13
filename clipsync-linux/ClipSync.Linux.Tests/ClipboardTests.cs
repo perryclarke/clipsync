@@ -107,17 +107,70 @@ public class ClipboardWatcherTests
         Assert.Null(Capture(offer));
     }
 
-    /// A copied file used to travel as its path, which no other machine
-    /// could use. It is no longer sent at all.
+    /// A copied file that cannot be read (here, one that does not exist)
+    /// sends nothing: not even the path the file manager also offers as text.
     [Fact]
-    public void CopiedFilesAreNotSent()
+    public void AnUnreadableCopiedFileSendsNothing()
     {
         var offer = new FakeOffer(new Dictionary<string, byte[]>
         {
-            ["text/uri-list"] = Utf8("file:///tmp/one.txt\n"),
+            ["text/uri-list"] = Utf8("file:///nonexistent/clipsync-test/one.txt\n"),
+            ["text/plain;charset=utf-8"] = Utf8("/nonexistent/clipsync-test/one.txt"),
         });
 
         Assert.Null(Capture(offer));
+    }
+
+    /// Copied files travel as their contents, one format each, named.
+    [Fact]
+    public void CopiedFilesAreSentAsTheirContents()
+    {
+        var dir = System.IO.Directory.CreateTempSubdirectory("clipsync-files-").FullName;
+        try
+        {
+            var a = System.IO.Path.Combine(dir, "a b.txt");
+            var b = System.IO.Path.Combine(dir, "b.bin");
+            System.IO.File.WriteAllText(a, "alpha");
+            System.IO.File.WriteAllBytes(b, new byte[] { 1, 2, 3 });
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(dir, "folder"));
+            var offer = new FakeOffer(new Dictionary<string, byte[]>
+            {
+                ["text/uri-list"] = Utf8($"{new Uri(a).AbsoluteUri}\r\n{new Uri(b).AbsoluteUri}\r\n" +
+                                         $"{new Uri(System.IO.Path.Combine(dir, "folder")).AbsoluteUri}\r\n"),
+                ["text/plain;charset=utf-8"] = Utf8(a),
+            });
+
+            var item = Capture(offer)!;
+
+            Assert.Equal(new[] { FileFormats.Mime("a b.txt"), FileFormats.Mime("b.bin") },
+                         item.Formats.Select(f => f.Mime));
+            Assert.Equal("alpha", Encoding.UTF8.GetString(item.Formats[0].Inline!));
+            Assert.DoesNotContain("text/plain;charset=utf-8", offer.Received);
+        }
+        finally { System.IO.Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void FilesAreNotReadWhenNoRecipientWouldSaveThem()
+    {
+        var offer = new FakeOffer(new Dictionary<string, byte[]>
+        {
+            ["text/uri-list"] = Utf8("file:///etc/hosts\n"),
+            ["text/plain;charset=utf-8"] = Utf8("/etc/hosts"),
+        });
+        var backend = new FakeBackend();
+        var watcher = new ClipboardWatcher(backend, new ClipboardWriter(backend), new byte[32], TempSettings())
+        {
+            RecipientsTakeFiles = () => false,
+        };
+        ClipboardItem? got = null;
+        watcher.OnLocalCopy = i => got = i;
+        watcher.Start();
+        backend.Raise(offer);
+
+        // The text the file manager offers still goes, as it would for any copy.
+        Assert.Equal("text/plain;charset=utf-8", Assert.Single(got!.Formats).Mime);
+        Assert.DoesNotContain("text/uri-list", offer.Received);
     }
 
     /// The first 80 characters of the text used to ride along as a `hint`

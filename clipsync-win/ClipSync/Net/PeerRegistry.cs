@@ -75,6 +75,19 @@ public sealed class PeerRegistry
         }
     }
 
+    /// Whether any of those recipients would save a copied file. When none
+    /// would, a watcher does not read the files at all.
+    public bool RecipientsTakeFiles
+    {
+        get
+        {
+            foreach (var (hex, pc) in _connections)
+                if (pc.SyncAllowed && pc.PeerCaps.Contains("file")
+                    && (ShouldSyncWith is not { } gate || gate(hex))) return true;
+            return false;
+        }
+    }
+
     private static string Clamp(string s) => s.Length <= 64 ? s : s[..64];
 
     /// Called by Discovery whenever a service instance is seen on the network.

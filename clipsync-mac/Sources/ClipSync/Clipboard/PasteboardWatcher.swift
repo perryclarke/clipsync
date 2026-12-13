@@ -14,6 +14,8 @@ final class PasteboardWatcher {
     var hasRecipients: (() -> Bool)?
     /// Whether any of those recipients can use Mac-private types.
     var recipientsTakePrivateTypes: (() -> Bool)?
+    /// Whether any of them would save a copied file.
+    var recipientsTakeFiles: (() -> Bool)?
 
     private let pasteboard = NSPasteboard.general
     private weak var writer: PasteboardWriter?
@@ -150,6 +152,28 @@ final class PasteboardWatcher {
 
     private func snapshot(policy: ContentPolicy) -> ClipboardItem? {
         guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return nil }
+
+        // Copied files: their contents travel, and nothing else on the
+        // pasteboard does (Finder also offers the names as text and the
+        // icons as images, which would only replace the files on the far
+        // clipboard).
+        let fileURLs = items.compactMap { $0.string(forType: .fileURL) }
+            .compactMap { URL(string: $0) }.filter(\.isFileURL)
+        if !fileURLs.isEmpty {
+            guard !policy.textOnly, recipientsTakeFiles?() ?? true else {
+                Log.write("PasteboardWatcher: copied files not read (text only, or no peer takes files)")
+                return nil
+            }
+            let (formats, skipped) = FileTransfer.read(fileURLs, maxBytes: policy.maxItemBytes)
+            // Never the names: a file name is content.
+            for s in skipped { Log.write("PasteboardWatcher: a copied file was not sent (%@)", s.reason) }
+            guard !formats.isEmpty else { return nil }
+            defer { nextSeq &+= 1 }
+            return ClipboardItem(seq: nextSeq, originDid: identity.did,
+                                 tsMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                                 formats: formats, hint: nil)
+        }
+
         // Types in pasteboard order across items, each remembering the item
         // that holds it so the read goes to the right one.
         var owners: [String: NSPasteboardItem] = [:]

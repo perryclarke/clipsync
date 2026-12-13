@@ -18,15 +18,60 @@ public sealed class ClipboardWriter
     /// PROTOCOL.md §8 and the other two clients.
     private static readonly TimeSpan RecentWindow = TimeSpan.FromSeconds(5);
 
+    /// Where received files are saved. Settable so tests do not write into
+    /// a real Downloads folder.
+    public string FilesDirectory { get; set; } = DefaultFilesDirectory();
+
     public ClipboardWriter(IClipboardBackend backend)
     {
         _backend = backend;
+    }
+
+    /// `ClipSync` inside the user's Downloads folder, as XDG defines it.
+    public static string DefaultFilesDirectory()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var downloads = System.IO.Path.Combine(home, "Downloads");
+        try
+        {
+            var config = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") is { Length: > 0 } c
+                ? c : System.IO.Path.Combine(home, ".config");
+            var dirs = System.IO.Path.Combine(config, "user-dirs.dirs");
+            if (System.IO.File.Exists(dirs))
+            {
+                foreach (var line in System.IO.File.ReadLines(dirs))
+                {
+                    if (!line.StartsWith("XDG_DOWNLOAD_DIR=", StringComparison.Ordinal)) continue;
+                    var value = line["XDG_DOWNLOAD_DIR=".Length..].Trim().Trim('"');
+                    value = value.Replace("$HOME", home);
+                    if (System.IO.Path.IsPathRooted(value)) downloads = value;
+                }
+            }
+        }
+        catch { /* fall back to ~/Downloads */ }
+        return System.IO.Path.Combine(downloads, "ClipSync");
+    }
+
+    /// Received files are saved, then offered on the clipboard as files, so
+    /// Paste in a file manager drops them wherever the user is.
+    private void ApplyFiles(ClipboardItem item)
+    {
+        var paths = FileTransfer.Save(item, FilesDirectory);
+        if (paths.Count == 0)
+        {
+            Identity.Log($"ClipboardWriter: no file in item seq={item.Seq} could be saved");
+            return;
+        }
+        _backend.SetSelection(ClipboardFormats.FileTargets(paths));
+        Identity.Log($"ClipboardWriter: saved {paths.Count} file(s) from item seq={item.Seq} and put them on the clipboard");
     }
 
     public void Apply(ClipboardItem item)
     {
         try
         {
+            if (item.HasFiles()) { ApplyFiles(item); return; }
+
             var data = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             var written = new List<ClipFormat>();
 

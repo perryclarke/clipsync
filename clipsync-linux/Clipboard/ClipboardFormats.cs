@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace ClipSync.Clipboard;
 
@@ -37,6 +38,37 @@ internal static class ClipboardFormats
     /// What 0.8 clients sent for a copied file: its path, with no contents.
     /// No longer sent, and still skipped on arrival from an older peer.
     public const string FileUrlMime = "application/x-file-url";
+
+    /// The X target carrying copied files, one `file://` URI per line.
+    public const string UriListTarget = "text/uri-list";
+    /// What GNOME Files and other GTK file managers read on paste.
+    public const string GnomeCopiedFilesTarget = "x-special/gnome-copied-files";
+
+    /// Decode one `text/uri-list` line into a filesystem path, or null if
+    /// it is a comment, blank, or not a local file.
+    public static string? PathFromUriListLine(string line)
+    {
+        line = line.Trim();
+        if (line.Length == 0 || line.StartsWith('#')) return null;
+        if (!line.StartsWith("file://", StringComparison.OrdinalIgnoreCase)) return null;
+        try { return Uri.UnescapeDataString(new Uri(line).AbsolutePath); }
+        catch { return null; }
+    }
+
+    /// The selection targets that put `paths` on the clipboard as files a
+    /// file manager can paste.
+    public static Dictionary<string, byte[]> FileTargets(IReadOnlyList<string> paths)
+    {
+        var uris = paths.Select(p => new Uri(p).AbsoluteUri).ToList();
+        var utf8 = System.Text.Encoding.UTF8;
+        return new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [UriListTarget] = utf8.GetBytes(string.Join("\r\n", uris) + "\r\n"),
+            [GnomeCopiedFilesTarget] = utf8.GetBytes("copy\n" + string.Join("\n", uris)),
+            ["text/plain;charset=utf-8"] = utf8.GetBytes(string.Join("\n", paths)),
+            ["UTF8_STRING"] = utf8.GetBytes(string.Join("\n", paths)),
+        };
+    }
 
     /// The target password managers add to a copy that should not be
     /// recorded or sent on (KeePassXC, KWallet, Bitwarden). Its value is the

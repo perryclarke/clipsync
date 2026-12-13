@@ -96,7 +96,7 @@ public sealed class PeerConnection
     /// on the far side.
     private long _sendGeneration;
 
-    public static readonly string[] LocalCaps = { "text", "image", "rich", "stream", "pair" };
+    public static readonly string[] LocalCaps = { "text", "image", "rich", "stream", "pair", "file" };
 
     /// One ping per 30 s is the only traffic an idle link carries, and the
     /// only keepalive: TCP keepalive on top of it was a second timer doing
@@ -284,6 +284,8 @@ public sealed class PeerConnection
 
             // Planned under the write lock, so stream ids go on the wire in
             // the order they were allocated.
+            // File contents go only to a peer that will save them.
+            if (!_peerCaps.Contains("file")) item = item.WithoutFiles();
             var plan = StreamPlanner.Plan(item, PeerStreams, () => _nextStreamId++, maxItemBytes);
             foreach (var d in plan.Dropped)
                 Identity.Log($"PeerConnection: dropping {d.Mime} ({d.Size / (1024.0 * 1024.0):F1} MB): {d.Reason}");

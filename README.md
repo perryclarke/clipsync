@@ -166,10 +166,33 @@ Not synced:
   (`ExcludeClipboardContentFromMonitorProcessing` and friends), or carrying
   `x-kde-passwordManagerHint` on Linux stays on the machine it was copied
   on. 1Password, KeePassXC, Bitwarden and the like set these.
-- **Files.** Copying a file in Finder or Explorer sends nothing. (0.8
-  sent the path, which no other machine could use.)
+- **Folders**, and files larger than *Largest item to sync*. See *Files*
+  below.
 - **Copies made while nobody is listening.** With no peer connected, or
   with sending paused, the clipboard is not even read.
+
+### Files
+
+Copy a file in Finder, Explorer or Files and its contents are sent, not
+its path. On the receiving machine the file is saved to a `ClipSync`
+folder inside Downloads and placed on the clipboard as a file, so
+**Paste** in a file manager drops it wherever you are. Several files
+copied together arrive together, up to 64.
+
+- A file never overwrites one already in `Downloads/ClipSync`: a second
+  `notes.txt` becomes `notes 2.txt`. Nothing cleans the folder up; what
+  arrives stays until you delete it.
+- The size limit is *Largest item to sync* (25 MB unless you raise it),
+  for the copy as a whole. A file that does not fit is left out and the
+  others still go. Files are held in memory while they travel, which is
+  why the ceiling is 100 MB.
+- Folders are not sent, and neither is anything while *Sync text only*
+  is on.
+- A received file is marked as having come from another machine
+  (quarantined on macOS, Mark of the Web on Windows), so the system
+  checks it before running it, as it would a download.
+- macOS asks once for permission to use the Downloads folder, and may
+  ask again the first time you copy a file out of Desktop or Documents.
 
 ### Debug section
 
@@ -354,10 +377,13 @@ the `stream` capability and receive only the ≤ 64 KiB formats.
 
 Still open:
 
-1. **File contents are not transferred.** A copied file is not synced
-   at all. Sending file bytes (destination folder, many files, name
-   collisions) is a separate piece of work that would reuse the same
-   chunk stream.
+1. **Folders are not transferred**, only the files you copy directly.
+2. **Linux tidying.** Untrusted devices that leave the network stay
+   listed until restart (the other two drop them), and the clipboard
+   thread wakes five times a second. Both need a Linux machine to fix
+   and test.
+3. **Signing.** The macOS build is not notarized and the Windows
+   installer is self-signed; see *Installation*.
 
 ## Disclosure
 While I have 40 years experience with C, 30 with C++ and 20 with Objective-C, I have not

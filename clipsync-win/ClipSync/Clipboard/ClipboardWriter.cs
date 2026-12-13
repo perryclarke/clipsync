@@ -15,8 +15,81 @@ public sealed class ClipboardWriter
     private readonly object _lock = new();
     private readonly List<(byte[] Hash, DateTime Expiry)> _recent = new();
 
+    /// `ClipSync` inside the user's Downloads folder.
+    public static string FilesDirectory()
+    {
+        string? downloads = null;
+        try
+        {
+            // FOLDERID_Downloads. There is no Environment.SpecialFolder for
+            // it, and the folder can have been moved off the profile.
+            var id = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+            if (SHGetKnownFolderPath(ref id, 0, IntPtr.Zero, out var p) == 0)
+            {
+                downloads = System.Runtime.InteropServices.Marshal.PtrToStringUni(p);
+                System.Runtime.InteropServices.Marshal.FreeCoTaskMem(p);
+            }
+        }
+        catch { }
+        downloads ??= System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        return System.IO.Path.Combine(downloads, "ClipSync");
+    }
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll")]
+    private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
+
+    /// Mark a saved file as having come from another machine, as a browser
+    /// does, so SmartScreen and Office's Protected View look at it first.
+    /// Best effort: the stream only exists on NTFS.
+    private static void MarkOfTheWeb(string path)
+    {
+        try { System.IO.File.WriteAllText(path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); }
+        catch { }
+    }
+
+    /// Received files are saved, then put on the clipboard as files, so
+    /// Paste in Explorer drops them wherever the user is.
+    private async System.Threading.Tasks.Task ApplyFilesAsync(ClipboardItem item)
+    {
+        try
+        {
+            var paths = await System.Threading.Tasks.Task.Run(
+                () => FileTransfer.Save(item, FilesDirectory(), MarkOfTheWeb));
+            if (paths.Count == 0)
+            {
+                Identity.Log($"ClipboardWriter: no file in item seq={item.Seq} could be saved");
+                return;
+            }
+            var storage = new List<Windows.Storage.IStorageItem>();
+            foreach (var p in paths) storage.Add(await Windows.Storage.StorageFile.GetFileFromPathAsync(p));
+
+            var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
+            pkg.SetStorageItems(storage);
+            pkg.SetData(ClipboardMarkers.OwnWrite, "1");
+            App.UIDispatcher.TryEnqueue(() =>
+            {
+                try
+                {
+                    WinClipboard.SetContent(pkg);
+                    WinClipboard.Flush();
+                    Identity.Log($"ClipboardWriter: saved {paths.Count} file(s) from item seq={item.Seq} and put them on the clipboard");
+                }
+                catch (Exception ex2)
+                {
+                    Identity.Log($"ClipboardWriter dispatch error: {ex2.GetType().Name}: {ex2.Message}");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Identity.Log($"ClipboardWriter: saving files failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
     public void Apply(ClipboardItem item)
     {
+        if (item.HasFiles()) { _ = ApplyFilesAsync(item); return; }
         try
         {
             var pkg = new DataPackage { RequestedOperation = DataPackageOperation.Copy };

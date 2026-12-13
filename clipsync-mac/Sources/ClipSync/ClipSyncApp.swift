@@ -106,6 +106,7 @@ final class AppCoordinator: ObservableObject {
 
         watcher.hasRecipients = { [peers] in peers.hasRecipients }
         watcher.recipientsTakePrivateTypes = { [peers] in peers.recipientsTakePrivateTypes }
+        watcher.recipientsTakeFiles = { [peers] in peers.recipientsTakeFiles }
         watcher.onLocalCopy = { [weak self] item in
             self?.peers.broadcast(item)
         }

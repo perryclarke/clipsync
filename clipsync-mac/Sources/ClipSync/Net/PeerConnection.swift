@@ -68,7 +68,7 @@ final class PeerConnection {
 
     /// `uti`: this peer can use Mac-private pasteboard types, so it is sent
     /// them. Only Macs advertise it.
-    static let localCaps = ["text", "image", "rich", "stream", "uti", "pair"]
+    static let localCaps = ["text", "image", "rich", "stream", "uti", "pair", "file"]
 
     /// Per-connection stream_id source for formats we stream out.
     private var nextStreamId: UInt64 = 1
@@ -181,7 +181,9 @@ final class PeerConnection {
         }
         sendGeneration &+= 1
         let generation = sendGeneration
-        let item = peerCaps.contains("uti") ? item : item.withoutPrivateFormats()
+        var item = peerCaps.contains("uti") ? item : item.withoutPrivateFormats()
+        // File contents go only to a peer that will save them.
+        if !peerCaps.contains("file") { item = item.withoutFiles() }
         guard !item.formats.isEmpty else {
             onLog?("nothing in the item this peer can use, not sending")
             return

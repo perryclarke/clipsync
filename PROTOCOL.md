@@ -13,7 +13,7 @@ say what the clients do.
 3. Confidentiality and authenticity against any device that has not been
    explicitly trusted (pinned identity, mutual TLS 1.3).
 4. Trust is given once per device pair and remembered.
-5. Carry text, rich text and images. File contents are not carried.
+5. Carry text, rich text, images, and the contents of copied files.
 
 ## 2. Identity
 
@@ -141,6 +141,8 @@ change behaviour:
 
 - `pair`: the peer implements the pairing exchange of §7 and sends
   `paired` in its Hello.
+- `file`: the peer saves copied files it is sent (§6.2). A sender MUST
+  NOT send file formats to a peer without it.
 
 `text`, `image` and `rich` are advertised by every client and gate
 nothing. `files` was advertised by 0.8 and meant only that a copied
@@ -186,6 +188,7 @@ Formats are identified by MIME type:
 | `text/rtf`                    | RTF                                      |
 | `image/png`, `image/jpeg`     | The encoded image file. A client whose clipboard holds another encoding (BMP, TIFF) converts to PNG before sending. |
 | `application/x-uti;<uti>`     | A macOS pasteboard type with no portable equivalent, sent only to `uti` peers. |
+| `application/x-clipsync-file;name=<name>` | The contents of one copied file, sent only to `file` peers. See *Files* below. |
 
 Receivers skip formats they cannot place on their clipboard.
 `application/x-file-url` (a copied file's path, with no contents) was
@@ -193,6 +196,31 @@ sent by 0.8 clients; it is no longer sent and is skipped on receipt.
 
 A sender SHOULD send one representation of each piece of content, not
 every alias its clipboard offers for it.
+
+**Files.** When the clipboard holds copied files, the item carries one
+`application/x-clipsync-file` format per file, in order, and nothing
+else: not the paths as text, not icons. `<name>` is the file's name (no
+directory) as UTF-8, percent-encoded so that only `A–Z a–z 0–9 . _ -`
+appear bare. The bytes are the file's contents. Only regular files are
+sent; a folder is skipped. An item carries at most 64 files and is
+subject to the size policy of §10 like any other, so a file that does
+not fit is dropped and the rest still go.
+
+A receiver saves each file into a folder of its own (the shipping
+clients use `ClipSync` inside the user's Downloads folder) and then
+places those saved files on the clipboard as files, so that pasting in a
+file manager copies them to wherever the user is. The name is input from
+another machine and MUST be made safe before it is used: a receiver
+takes only the last path component by either separator, removes control
+characters, replaces `< > : " / \ | ? *`, refuses a leading dot and a
+trailing dot or space, prefixes a Windows device name (`CON`, `NUL`,
+`COM1` …), limits the length, and never overwrites an existing file
+(`name 2.ext`, `name 3.ext` …). A format whose name does not decode as
+UTF-8 is skipped. The shipping clients apply identical rules, pinned by
+shared test vectors, so a file gets the same name on each. A receiver
+SHOULD mark a saved file as having come from another machine where its
+platform has such a mark (the quarantine attribute on macOS, the
+`Zone.Identifier` stream on Windows).
 
 **Private copies.** A clipboard change that its owner has marked as
 secret or transient is, by default, not sent at all. The marks are: on

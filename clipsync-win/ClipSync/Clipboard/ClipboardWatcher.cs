@@ -24,6 +24,10 @@ public sealed class ClipboardWatcher
     /// for no one.
     public Func<bool>? HasRecipients;
 
+    /// Whether any recipient would save a copied file. When none would the
+    /// files are not read.
+    public Func<bool>? RecipientsTakeFiles;
+
     private readonly ClipboardWriter _writer;
     private readonly ForegroundTracker _foreground;
     private readonly AppSettings _settings;
@@ -95,14 +99,40 @@ public sealed class ClipboardWatcher
 
             var formats = new List<ClipFormat>();
 
-            if (view.Contains(StandardDataFormats.Text))
+            // Copied files: their contents travel, and nothing else on the
+            // clipboard does (Explorer also offers the paths as text, which
+            // would only replace the files on the far clipboard).
+            if (view.Contains(StandardDataFormats.StorageItems))
+            {
+                if (policy.TextOnly || !(RecipientsTakeFiles?.Invoke() ?? true))
+                {
+                    Identity.Log("ClipboardWatcher: copied files not read (text only, or no peer takes files)");
+                    return;
+                }
+                var paths = new List<string>();
+                foreach (var storageItem in await view.GetStorageItemsAsync())
+                    if (!string.IsNullOrEmpty(storageItem.Path)) paths.Add(storageItem.Path);
+                var skipped = new List<FileTransfer.Skipped>();
+                // Off the UI thread: this is file I/O, up to the size limit.
+                formats = await Task.Run(() => FileTransfer.Read(paths, policy.MaxItemBytes, skipped));
+                // Never the names: a file name is content.
+                foreach (var s in skipped) Identity.Log($"ClipboardWatcher: a copied file was not sent ({s.Reason})");
+                if (formats.Count == 0)
+                {
+                    Identity.Log("ClipboardWatcher: none of the copied files could be sent");
+                    return;
+                }
+            }
+
+            var files = formats.Count > 0;
+            if (!files && view.Contains(StandardDataFormats.Text))
             {
                 var s = await view.GetTextAsync();
                 var bytes = System.Text.Encoding.UTF8.GetBytes(s);
                 formats.Add(new ClipFormat("text/plain;charset=utf-8", (ulong)bytes.Length, bytes, null));
             }
             // "Sync text only": plain text, not even its rich siblings.
-            if (!policy.TextOnly && view.Contains(StandardDataFormats.Html))
+            if (!files && !policy.TextOnly && view.Contains(StandardDataFormats.Html))
             {
                 // Windows holds HTML as CF_HTML: the markup wrapped in a
                 // header of byte offsets. On the wire text/html is the
@@ -115,7 +145,7 @@ public sealed class ClipboardWatcher
                     formats.Add(new ClipFormat("text/html", (ulong)bytes.Length, bytes, null));
                 }
             }
-            if (!policy.TextOnly && view.Contains(StandardDataFormats.Bitmap))
+            if (!files && !policy.TextOnly && view.Contains(StandardDataFormats.Bitmap))
             {
                 if (await ReadImageAsync(view) is { } image) formats.Add(image);
             }
@@ -136,7 +166,7 @@ public sealed class ClipboardWatcher
 
             // Second line of loop suppression, for a write of ours that came
             // back without its marker (a clipboard manager re-publishing it).
-            if (!manual && _writer.ConsumeRecentWrite(item.CanonicalHash()))
+            if (!manual && !files && _writer.ConsumeRecentWrite(item.CanonicalHash()))
             {
                 Identity.Log("ClipboardWatcher: change matches a recent write of ours, not sending");
                 return;
