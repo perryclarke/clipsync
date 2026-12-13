@@ -137,6 +137,8 @@ public sealed partial class TrayPopup : Window
         PausedBadge.Visibility = paused ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void OnSendNow(object sender, RoutedEventArgs e) => App.Current.SendClipboardNow();
+
     private void OnTogglePause(object sender, RoutedEventArgs e)
     {
         var pause = App.Current.Pause;
@@ -152,6 +154,8 @@ public sealed partial class TrayPopup : Window
     /// Trust button a pending peer needs or the per-peer pause toggle.
     private UIElement BuildPeerRow(Peer peer, bool first)
     {
+        if (peer.State == PeerState.Confirming) return BuildConfirmingRow(peer, first);
+
         // A muted peer reads as paused whatever its connection is doing: the
         // reason nothing reaches it is the mute, not the network, and saying
         // "Online" there would be actively misleading.
@@ -314,6 +318,104 @@ public sealed partial class TrayPopup : Window
         };
     }
 
+    /// A device that is connected but not yet paired (PROTOCOL.md §7). The
+    /// code is the whole point of the row, so it gets the room: the user is
+    /// about to read it off one screen and find it on another. Same layout
+    /// and wording as the Mac popover's.
+    private UIElement BuildConfirmingRow(Peer peer, bool first)
+    {
+        var did = peer.DidHex;
+        var name = peer.Name;
+        var blue = Themed("SystemFillColorAttentionBrush", Colors.DodgerBlue);
+        var secondary = Themed("TextFillColorSecondaryBrush", Colors.Gray);
+
+        var stack = new StackPanel { Spacing = 6, Padding = new Thickness(12, 8, 12, 8) };
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
+        {
+            Width = 8, Height = 8, Fill = blue, VerticalAlignment = VerticalAlignment.Center,
+        };
+        AutomationProperties.SetAccessibilityView(dot, AccessibilityView.Raw);
+        header.Children.Add(dot);
+        header.Children.Add(new TextBlock
+        {
+            Text = name,
+            FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        stack.Children.Add(header);
+
+        var message = peer.Pairing switch
+        {
+            PairPhase.NeedsUpdate => $"Update ClipSync on {name} to pair with it.",
+            PairPhase.AwaitingUser => $"Check that {name} shows the same code.",
+            PairPhase.AwaitingPeer => $"Waiting for {name} to confirm.",
+            _ => "Pairing…",
+        };
+        stack.Children.Add(new TextBlock
+        {
+            Text = message, FontSize = 12, Foreground = secondary, TextWrapping = TextWrapping.Wrap,
+        });
+
+        var hasCode = peer.PairingCode is not null
+                      && peer.Pairing is PairPhase.AwaitingUser or PairPhase.AwaitingPeer;
+        if (hasCode)
+        {
+            var code = new TextBlock
+            {
+                Text = Pairing.Display(peer.PairingCode!),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 26,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            // Read digit by digit, not as one six-figure number.
+            AutomationProperties.SetName(code, "Pairing code " + string.Join(" ", peer.PairingCode!.ToCharArray()));
+            stack.Children.Add(code);
+        }
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var cancel = new Button { Content = "Cancel", Padding = new Thickness(12, 2, 12, 2) };
+        AutomationProperties.SetName(cancel, $"Cancel pairing with {name}");
+        cancel.Click += (_, _) =>
+        {
+            Identity.Log($"Pairing cancel clicked: {name} did={did[..8]}");
+            if (peer.Pairing == PairPhase.NeedsUpdate) App.Current.ForgetDevice(did);
+            else App.Current.Peers.CancelPairing(did);
+            SettingsWindow.RefreshTrustedIfOpen();
+        };
+        buttons.Children.Add(cancel);
+        if (peer.Pairing == PairPhase.AwaitingUser)
+        {
+            var confirm = new Button
+            {
+                Content = "Codes match",
+                Padding = new Thickness(12, 2, 12, 2),
+                Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            };
+            AutomationProperties.SetName(confirm, $"Codes match for {name}");
+            confirm.Click += (_, _) =>
+            {
+                Identity.Log($"Pairing confirm clicked: {name} did={did[..8]}");
+                App.Current.Peers.ConfirmPairing(did);
+            };
+            buttons.Children.Add(confirm);
+        }
+        stack.Children.Add(buttons);
+
+        return new Border
+        {
+            Child = stack,
+            BorderBrush = Themed("CardStrokeColorDefaultBrush", Colors.Gray),
+            BorderThickness = new Thickness(0, first ? 0 : 1, 0, 0),
+        };
+    }
+
     /// Per-peer send toggle. Offered on known peers whether they are online
     /// or not: the mute persists, so muting a machine that happens to be off
     /// right now is a reasonable thing to want. A pending peer has no such
@@ -324,7 +426,7 @@ public sealed partial class TrayPopup : Window
         var name = peer.Name;
 
         // Verb, not state: the button says what pressing it will do.
-        var label = muted ? $"Resume syncing to {name}" : $"Pause syncing to {name}";
+        var label = muted ? $"Resume syncing with {name}" : $"Pause syncing with {name}";
         var btn = new Button
         {
             Content = new FontIcon { Glyph = muted ? PlayGlyph : PauseGlyphText, FontSize = 12 },

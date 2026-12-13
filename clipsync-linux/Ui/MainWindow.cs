@@ -1,5 +1,6 @@
 using System;
 using ClipSync.Security;
+using ClipSync.Settings;
 
 namespace ClipSync.Ui;
 
@@ -109,7 +110,9 @@ internal sealed class MainWindow
             _groups.Append(SyncingGroup(content));
             _groups.Append(DevicesGroup(content));
             if (content.Hidden.Count > 0) _groups.Append(HiddenGroup(content));
+            _groups.Append(ContentGroup(content));
             _groups.Append(ExcludedGroup(content, pendingExclusion));
+            _groups.Append(TrustedGroup(content));
             _groups.Append(GeneralGroup());
             _groups.Append(DebugGroup());
         }
@@ -144,6 +147,17 @@ internal sealed class MainWindow
         };
         group.Add(pauseRow);
 
+        var sendNow = Adw.ActionRow.New();
+        sendNow.SetUseMarkup(false);
+        sendNow.SetTitle(WindowModel.SendNowTitle);
+        sendNow.SetSubtitle(WindowModel.SendNowSubtitle);
+        var sendButton = Gtk.Button.NewWithLabel(WindowModel.SendNowButton);
+        sendButton.SetValign(Gtk.Align.Center);
+        sendButton.OnClicked += (_, _) => _actions!.SendNow?.Invoke();
+        sendNow.AddSuffix(sendButton);
+        sendNow.SetActivatableWidget(sendButton);
+        group.Add(sendNow);
+
         var device = Adw.ActionRow.New();
         device.SetUseMarkup(false);
         device.SetTitle("This device");
@@ -175,6 +189,37 @@ internal sealed class MainWindow
             row.SetUseMarkup(false);
             row.SetTitle(device.Title);
             row.SetSubtitle(device.Subtitle);
+
+            if (device.Code is { } code)
+            {
+                // The code is what the user is here to read, so it is set
+                // large and in the row itself rather than in the subtitle.
+                var label = Gtk.Label.New(code);
+                label.AddCssClass("title-2");
+                label.AddCssClass("numeric");
+                label.SetValign(Gtk.Align.Center);
+                label.SetMarginEnd(6);
+                row.AddSuffix(label);
+            }
+
+            if (device.OffersCancelPairing)
+            {
+                var cancel = Gtk.Button.NewWithLabel(WindowModel.CancelLabel);
+                cancel.SetValign(Gtk.Align.Center);
+                var did = device.Did;
+                cancel.OnClicked += (_, _) => _actions!.CancelPairing?.Invoke(did);
+                row.AddSuffix(cancel);
+            }
+
+            if (device.OffersConfirm)
+            {
+                var confirm = Gtk.Button.NewWithLabel(WindowModel.CodesMatchLabel);
+                confirm.AddCssClass("suggested-action");
+                confirm.SetValign(Gtk.Align.Center);
+                var did = device.Did;
+                confirm.OnClicked += (_, _) => _actions!.ConfirmPairing?.Invoke(did);
+                row.AddSuffix(confirm);
+            }
 
             if (device.OffersTrust)
             {
@@ -218,6 +263,101 @@ internal sealed class MainWindow
         }
 
         return group;
+    }
+
+    private Adw.SwitchRow PolicySwitch(string title, string subtitle, bool active,
+                                       Func<bool, ContentPolicy> change)
+    {
+        var row = Adw.SwitchRow.New();
+        row.SetUseMarkup(false);
+        row.SetTitle(title);
+        row.SetSubtitle(subtitle);
+        row.SetActive(active);
+        row.OnNotify += (_, args) =>
+        {
+            if (_rebuilding || args.Pspec.GetName() != "active") return;
+            _actions!.SetContent?.Invoke(change(row.GetActive()));
+        };
+        return row;
+    }
+
+    private Adw.PreferencesGroup ContentGroup(WindowContent content)
+    {
+        var policy = content.Content;
+        var group = Adw.PreferencesGroup.New();
+        group.SetTitle(WindowModel.ContentTitle);
+
+        group.Add(PolicySwitch(WindowModel.AutoSendTitle, WindowModel.AutoSendSubtitle,
+                               policy.AutoSend, on => policy with { AutoSend = on }));
+        group.Add(PolicySwitch(WindowModel.TextOnlyTitle, WindowModel.TextOnlySubtitle,
+                               policy.TextOnly, on => policy with { TextOnly = on }));
+
+        var size = Adw.ComboRow.New();
+        size.SetUseMarkup(false);
+        size.SetTitle(WindowModel.MaxSizeTitle);
+        size.SetSubtitle(WindowModel.MaxSizeSubtitle);
+        size.SetModel(Gtk.StringList.New(
+            Array.ConvertAll(ContentPolicy.Sizes, WindowModel.SizeLabel)));
+        size.SetSelected((uint)Math.Max(0, Array.IndexOf(ContentPolicy.Sizes, policy.MaxItemMB)));
+        size.OnNotify += (_, args) =>
+        {
+            if (_rebuilding || args.Pspec.GetName() != "selected") return;
+            var index = (int)size.GetSelected();
+            if (index < 0 || index >= ContentPolicy.Sizes.Length) return;
+            _actions!.SetContent?.Invoke(policy with { MaxItemMB = ContentPolicy.Sizes[index] });
+        };
+        group.Add(size);
+
+        group.Add(PolicySwitch(WindowModel.PrivateTitle, WindowModel.PrivateSubtitle,
+                               policy.SyncPrivate, on => policy with { SyncPrivate = on }));
+        return group;
+    }
+
+    private Adw.PreferencesGroup TrustedGroup(WindowContent content)
+    {
+        var group = Adw.PreferencesGroup.New();
+        group.SetTitle(WindowModel.TrustedTitle);
+
+        if (content.Trusted.Count == 0)
+        {
+            var empty = Adw.ActionRow.New();
+            empty.SetTitle(WindowModel.NoTrusted);
+            empty.SetSensitive(false);
+            group.Add(empty);
+            return group;
+        }
+
+        foreach (var device in content.Trusted)
+        {
+            var row = Adw.ActionRow.New();
+            row.SetUseMarkup(false);
+            row.SetTitle(device.Title);
+            row.SetSubtitle(device.Subtitle);
+
+            var forget = Gtk.Button.NewWithLabel(WindowModel.ForgetLabel);
+            forget.SetValign(Gtk.Align.Center);
+            var did = device.Did;
+            var name = device.Title;
+            forget.OnClicked += (_, _) => ConfirmForget(did, name);
+            row.AddSuffix(forget);
+            group.Add(row);
+        }
+        return group;
+    }
+
+    private void ConfirmForget(string did, string name)
+    {
+        var dialog = Adw.AlertDialog.New(WindowModel.ForgetHeading(name), WindowModel.ForgetBody);
+        dialog.AddResponse("cancel", WindowModel.CancelLabel);
+        dialog.AddResponse("forget", WindowModel.ForgetConfirm);
+        dialog.SetResponseAppearance("forget", Adw.ResponseAppearance.Destructive);
+        dialog.SetDefaultResponse("cancel");
+        dialog.SetCloseResponse("cancel");
+        dialog.OnResponse += (_, args) =>
+        {
+            if (args.Response == "forget") _actions!.Forget?.Invoke(did);
+        };
+        dialog.Present(_window);
     }
 
     private Adw.PreferencesGroup ExcludedGroup(WindowContent content, string pendingText)

@@ -18,6 +18,13 @@ public enum MessageType : byte
     ProtocolError = 10,
     // 3, 4, 7 and 10 are reserved and unimplemented; 128–131 were reserved
     // for an enrollment that was never built. See PROTOCOL.md.
+
+    // Pairing, PROTOCOL.md §7.
+    PairCommit = 200,
+    PairNonce = 201,
+    PairReveal = 202,
+    PairConfirm = 203,
+    PairCancel = 204,
 }
 
 public static class Codec
@@ -46,7 +53,7 @@ public static class Codec
         return outBuf;
     }
 
-    public static byte[] EncodeHello(byte[] did, string name, string[] caps, string ver)
+    public static byte[] EncodeHello(byte[] did, string name, string[] caps, string ver, bool paired)
     {
         var o = CBORObject.NewMap();
         o.Add("t", (int)MessageType.Hello);
@@ -57,7 +64,33 @@ public static class Codec
         foreach (var c in caps) arr.Add(c);
         o.Add("caps", arr);
         o.Add("ver", ver);
+        o.Add("paired", paired);
         return Frame(o);
+    }
+
+    /// PairCommit, PairNonce and PairReveal each carry one byte string;
+    /// PairConfirm and PairCancel carry nothing.
+    public static byte[] EncodePair(MessageType t, byte[]? value = null)
+    {
+        var o = CBORObject.NewMap();
+        o.Add("t", (int)t);
+        if (value is not null) o.Add(t == MessageType.PairCommit ? "commit" : "nonce", value);
+        return Frame(o);
+    }
+
+    public static byte[]? DecodePairValue(CBORObject body, string key)
+    {
+        if (!body.ContainsKey(key) || body[key].Type != CBORType.ByteString) return null;
+        var v = body[key].GetByteString();
+        return v.Length == Pairing.NonceBytes ? v : null;
+    }
+
+    /// Whether the peer's Hello says it has confirmed us. Null if it does
+    /// not say (a peer from before pairing existed).
+    public static bool? DecodeHelloPaired(CBORObject body)
+    {
+        if (!body.ContainsKey("paired")) return null;
+        return body["paired"].IsTrue;
     }
 
     public static byte[] EncodePing()
@@ -93,6 +126,7 @@ public static class Codec
         }
         o.Add("formats", fms);
         if (item.Hint is { } h) o.Add("hint", h);
+        if (item.Sensitive) o.Add("sensitive", true);
         return Frame(o);
     }
 
@@ -209,6 +243,7 @@ public static class Codec
             body["origin_did"].GetByteString(),
             body["ts_ms"].ToObject<ulong>(),
             formats,
-            body.ContainsKey("hint") ? body["hint"].AsString() : null);
+            body.ContainsKey("hint") ? body["hint"].AsString() : null,
+            body.ContainsKey("sensitive") && body["sensitive"].IsTrue);
     }
 }

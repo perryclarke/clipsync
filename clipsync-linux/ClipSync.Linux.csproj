@@ -42,6 +42,7 @@
     <Compile Include="../clipsync-win/ClipSync.Core/Net/ClipboardItem.cs" Link="Shared/Net/ClipboardItem.cs" />
     <Compile Include="../clipsync-win/ClipSync.Core/Net/StreamPlanner.cs" Link="Shared/Net/StreamPlanner.cs" />
     <Compile Include="../clipsync-win/ClipSync.Core/Net/StreamAssembler.cs" Link="Shared/Net/StreamAssembler.cs" />
+    <Compile Include="../clipsync-win/ClipSync.Core/Net/Pairing.cs" Link="Shared/Net/Pairing.cs" />
     <Compile Include="../clipsync-win/ClipSync.Core/Settings/AppIdentity.cs" Link="Shared/Settings/AppIdentity.cs" />
     <Compile Include="../clipsync-win/ClipSync.Core/Settings/AppSettings.cs" Link="Shared/Settings/AppSettings.cs" />
     <Compile Include="../clipsync-win/ClipSync.Core/Sync/SyncPause.cs" Link="Shared/Sync/SyncPause.cs" />

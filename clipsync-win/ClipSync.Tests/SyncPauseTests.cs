@@ -33,8 +33,8 @@ public class SyncPauseTests : IDisposable
     {
         var p = New();
         Assert.False(p.GlobalPaused);
-        Assert.True(p.ShouldSendTo(Kodachrome));
-        Assert.True(p.ShouldSendTo(Other));
+        Assert.True(p.ShouldSyncWith(Kodachrome));
+        Assert.True(p.ShouldSyncWith(Other));
     }
 
     [Fact]
@@ -42,8 +42,8 @@ public class SyncPauseTests : IDisposable
     {
         var p = New();
         p.GlobalPaused = true;
-        Assert.False(p.ShouldSendTo(Kodachrome));
-        Assert.False(p.ShouldSendTo(Other));
+        Assert.False(p.ShouldSyncWith(Kodachrome));
+        Assert.False(p.ShouldSyncWith(Other));
     }
 
     [Fact]
@@ -51,8 +51,8 @@ public class SyncPauseTests : IDisposable
     {
         var p = New();
         p.SetMuted(Kodachrome, true);
-        Assert.False(p.ShouldSendTo(Kodachrome));
-        Assert.True(p.ShouldSendTo(Other));
+        Assert.False(p.ShouldSyncWith(Kodachrome));
+        Assert.True(p.ShouldSyncWith(Other));
     }
 
     [Fact]
@@ -63,7 +63,7 @@ public class SyncPauseTests : IDisposable
         var p = New();
         p.GlobalPaused = true;
         p.SetMuted(Kodachrome, false);
-        Assert.False(p.ShouldSendTo(Kodachrome));
+        Assert.False(p.ShouldSyncWith(Kodachrome));
     }
 
     [Fact]
@@ -73,8 +73,8 @@ public class SyncPauseTests : IDisposable
         p.SetMuted(Kodachrome, true);
         p.GlobalPaused = true;
         p.GlobalPaused = false;
-        Assert.False(p.ShouldSendTo(Kodachrome));
-        Assert.True(p.ShouldSendTo(Other));
+        Assert.False(p.ShouldSyncWith(Kodachrome));
+        Assert.True(p.ShouldSyncWith(Other));
     }
 
     [Fact]
@@ -82,7 +82,7 @@ public class SyncPauseTests : IDisposable
     {
         var p = New();
         p.SetMuted(Kodachrome.ToUpperInvariant(), true);
-        Assert.False(p.ShouldSendTo(Kodachrome));
+        Assert.False(p.ShouldSyncWith(Kodachrome));
         Assert.True(p.IsMuted(Kodachrome.ToUpperInvariant()));
     }
 
@@ -93,7 +93,7 @@ public class SyncPauseTests : IDisposable
 
         var reloaded = New();
         Assert.True(reloaded.IsMuted(Kodachrome));
-        Assert.False(reloaded.ShouldSendTo(Kodachrome));
+        Assert.False(reloaded.ShouldSyncWith(Kodachrome));
     }
 
     [Fact]

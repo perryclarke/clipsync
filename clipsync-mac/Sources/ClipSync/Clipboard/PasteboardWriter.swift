@@ -36,6 +36,11 @@ final class PasteboardWriter {
         // reading it back. The hash stays as a fallback for a clipboard
         // manager that re-publishes the item without the marker.
         pbItem.setData(Data(), forType: NSPasteboard.PasteboardType(FormatSelection.markerType))
+        if item.sensitive {
+            // Passed on as it was marked where it was copied, so clipboard
+            // history and other clipboard tools here leave it alone too.
+            pbItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        }
         lock.lock()
         recentWrites.append((item.canonicalHash, Date().addingTimeInterval(5)))
         lock.unlock()

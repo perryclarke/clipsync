@@ -39,6 +39,11 @@ dotnet build clipsync-win/ClipSync.Tests/ClipSync.Tests.csproj -p:EnableWindowsT
 dotnet test clipsync-linux/ClipSync.Linux.Tests/ClipSync.Linux.Tests.csproj
 ```
 
+`InteropTests` (one in each suite, opt-in) runs the Swift `PeerConnection`
+against the C# one over a real socket: pairing in both roles and a streamed
+item each way. Run it after touching the codec or the pairing exchange; the
+header comment in `InteropTests.cs` has the commands.
+
 The Windows app's non-XAML sources (`Net/`, `Security/`, `Clipboard/`) can be
 type-checked against the real WinRT projections by compiling them into a
 throwaway library project with `EnableWindowsTargeting` and a stub `App`
@@ -128,8 +133,8 @@ target. Keep new pure logic in `ClipSync.Core` so it stays testable.
 
 `AppCoordinator` (Mac) is the wiring diagram worth reading first: watcher →
 `peers.broadcast`, `peers.onRemoteItem` → writer, and a single
-`peers.shouldSendTo` predicate that folds the global pause and per-peer mutes
-together so the registry never learns what a pause is.
+`peers.shouldSyncWith` predicate that folds the global pause and per-peer
+mutes together so the registry never learns what a pause is.
 
 ### Invariants that span both implementations
 
@@ -140,9 +145,15 @@ together so the registry never learns what a pause is.
   tests in `clipsync-linux/ClipSync.Linux.Tests/IdentityTests.cs`.
 - **Peer identity binds at the TLS handshake**, from the verified
   certificate, never from the `Hello` (see commit `7a03b72`).
-- **Trust is two-sided TOFU.** A pending peer shows a Trust button; the first
-  side's connect fails until the second side also trusts. After a successful
-  `Hello`, both auto-promote into the persistent trust store.
+- **Trusting lets a peer connect; confirming lets it sync (§7).** A pending
+  peer shows a Trust button; the first side's connect fails until the second
+  side also trusts. The link then exists only to run the pairing exchange,
+  and both users confirm the six-digit code before any item crosses. The
+  arithmetic is pinned by the same fixed vectors in `PairingTests.swift` and
+  `PairingVectors.cs`; change both or neither. Entries from before 1.0 have
+  no `unconfirmed` mark and count as confirmed.
+- **A pause is both directions**, global or per peer, through the one
+  `shouldSyncWith` predicate.
 - **Size policy (§10).** ≤ 64 KiB inline, larger formats streamed in ≤ 1 MiB
   `FileChunk`s, item cap 100 MiB enforced by the sender (drop formats in
   order, log each drop). Streaming only to peers advertising the `stream`
@@ -163,7 +174,8 @@ together so the registry never learns what a pause is.
   `PeerRegistry`.
 - **The settings JSON schema is shared.** `~/Library/Application
   Support/ClipSync/settings.json` and `%LOCALAPPDATA%\ClipSync\settings.json`
-  hold the same keys (`excludedApps`, `pausedPeers`, `hiddenPeers`). Match the
+  hold the same keys (`excludedApps`, `pausedPeers`, `hiddenPeers`, and the
+  content policy: `textOnly`, `maxItemMB`, `syncPrivate`, `autoSend`). Match the
   shape exactly — DIDs lowercased, blank names falling back to the 8-hex
   fingerprint, unknown `kind` values skipped rather than treated as errors, so
   each platform tolerates the other's entries. Trust lives separately

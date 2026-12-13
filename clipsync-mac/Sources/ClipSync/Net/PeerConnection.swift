@@ -2,19 +2,51 @@ import Foundation
 import Crypto
 import Network
 import Security
+import SwiftCBOR
 
 enum PeerRole { case client, server }
 
 final class PeerConnection {
     let connection: NWConnection
     let role: PeerRole
-    private let identity: Identity
+    /// This device's did. Held as bytes rather than the Identity so the one
+    /// test seam below needs no keychain.
+    private let localDid: Data
+    private var localDidHex: String { localDid.map { String(format: "%02x", $0) }.joined() }
+    /// Set only by the test initialiser: the peer did to assume on a plain
+    /// TCP connection, in place of the one a TLS handshake would verify.
+    /// Everything above the handshake — framing, pairing, the sync gate —
+    /// is the same either way, and two keychain identities are not
+    /// something a test can conjure.
+    private let preverifiedPeerDid: Data?
     private let trustStore: TrustStore
 
     var onReady: (() -> Void)?
     var onItem: ((ClipboardItem) -> Void)?
     var onClose: (() -> Void)?
     var onLog: ((String) -> Void)?
+    /// Pairing moved on: a code appeared, the user or the peer confirmed, or
+    /// the link became allowed to sync.
+    var onPairingChanged: (() -> Void)?
+    /// Pairing was cancelled, by either side or by running out of attempts.
+    /// The peer has been removed from the trust store; carries its did hex.
+    var onUntrusted: ((String) -> Void)?
+
+    /// Whether clipboard items may cross this link. False until both
+    /// devices have confirmed each other (PROTOCOL.md §7): a connection to
+    /// a peer that is trusted but not yet confirmed exists only so the
+    /// pairing code can be exchanged.
+    private(set) var syncAllowed = false
+    private(set) var pairing: PairPhase = .none
+    /// The six digits to show, once the exchange has produced them.
+    private(set) var pairingCode: String?
+
+    private var committer = false
+    private var myNonce: Data?
+    private var peerCommit: Data?
+    private var peerNonce: Data?
+    private var localConfirmed = false
+    private var remoteConfirmed = false
 
     /// The peer's authoritative identity: the SHA-256 of the SPKI of the
     /// certificate it actually presented in the mTLS handshake, which the
@@ -36,7 +68,7 @@ final class PeerConnection {
 
     /// `uti`: this peer can use Mac-private pasteboard types, so it is sent
     /// them. Only Macs advertise it.
-    static let localCaps = ["text", "image", "rich", "stream", "uti"]
+    static let localCaps = ["text", "image", "rich", "stream", "uti", "pair"]
 
     /// Per-connection stream_id source for formats we stream out.
     private var nextStreamId: UInt64 = 1
@@ -69,7 +101,17 @@ final class PeerConnection {
 
     init(connection: NWConnection, identity: Identity, trustStore: TrustStore, role: PeerRole) {
         self.connection = connection
-        self.identity = identity
+        self.localDid = identity.did
+        self.preverifiedPeerDid = nil
+        self.trustStore = trustStore
+        self.role = role
+    }
+
+    init(connection: NWConnection, localDid: Data, trustStore: TrustStore, role: PeerRole,
+         preverifiedPeerDid: Data) {
+        self.connection = connection
+        self.localDid = localDid
+        self.preverifiedPeerDid = preverifiedPeerDid
         self.trustStore = trustStore
         self.role = role
     }
@@ -88,7 +130,9 @@ final class PeerConnection {
                 // can't be read (should be impossible after a successful
                 // pinned handshake), drop the connection rather than fall
                 // back to a self-asserted did.
-                guard self.capturePeerDid() else {
+                if let assumed = self.preverifiedPeerDid {
+                    self.peerDid = assumed
+                } else if !self.capturePeerDid() {
                     self.onLog?("conn \(self.role): no verified peer cert, closing")
                     self.connection.cancel()
                     return
@@ -130,7 +174,11 @@ final class PeerConnection {
     /// only when the previous one has been taken, so a large item costs one
     /// chunk of extra memory per peer rather than a second copy of itself,
     /// and a slow peer holds nothing but its place in the item.
-    func send(item: ClipboardItem) {
+    func send(item: ClipboardItem, maxItemBytes: UInt64 = StreamPlanner.maxItemBytes) {
+        guard syncAllowed else {
+            onLog?("not sending, pairing with this peer is not confirmed")
+            return
+        }
         sendGeneration &+= 1
         let generation = sendGeneration
         let item = peerCaps.contains("uti") ? item : item.withoutPrivateFormats()
@@ -138,7 +186,7 @@ final class PeerConnection {
             onLog?("nothing in the item this peer can use, not sending")
             return
         }
-        let plan = StreamPlanner.plan(item, peerStreams: peerStreams) {
+        let plan = StreamPlanner.plan(item, peerStreams: peerStreams, maxItemBytes: maxItemBytes) {
             defer { nextStreamId += 1 }
             return nextStreamId
         }
@@ -199,8 +247,9 @@ final class PeerConnection {
     }
 
     private func sendHello() {
-        let f = Codec.encodeHello(did: identity.did, name: Host.current().localizedName ?? "Mac",
-                                  caps: Self.localCaps, ver: AppVersion.current)
+        let f = Codec.encodeHello(did: localDid, name: Host.current().localizedName ?? "Mac",
+                                  caps: Self.localCaps, ver: AppVersion.current,
+                                  paired: trustStore.isConfirmed(hex: peerHex))
         send(f)
     }
 
@@ -282,7 +331,161 @@ final class PeerConnection {
             peerCaps = Codec.decodeHelloCaps(cbor)
             peerVersion = Codec.decodeHelloVersion(cbor)
             onLog?("hello from \(peerName ?? "?") \(peerVersion ?? "?") \(peerDid?.prefix(4).map { String(format: "%02x", $0) }.joined() ?? "?")")
+            guard beginPairingIfNeeded(peerSaysPaired: Codec.decodeHelloPaired(cbor)) else { return }
             onReady?()
+        case .pairCommit, .pairNonce, .pairReveal, .pairConfirm, .pairCancel:
+            handlePairing(type, cbor)
+        case .clipboardItem, .fileChunk, .fileEnd:
+            // Nothing a peer sends is acted on until it is confirmed.
+            guard syncAllowed else {
+                onLog?("ignoring \(type) from an unconfirmed peer")
+                return
+            }
+            handleItemFrame(type, cbor)
+        case .ping:
+            send(Codec.encodePong())
+        case .pong:
+            break
+        default:
+            break
+        }
+    }
+
+    private var peerHex: String { (peerDid ?? Data()).map { String(format: "%02x", $0) }.joined() }
+
+    // MARK: - Pairing (PROTOCOL.md §7)
+
+    /// Returns false if the connection was closed instead.
+    private func beginPairingIfNeeded(peerSaysPaired: Bool?) -> Bool {
+        let hex = peerHex
+        // A repeated Hello changes nothing.
+        guard pairing == .none, !syncAllowed else { return true }
+        let localPaired = trustStore.isConfirmed(hex: hex)
+        if !peerCaps.contains("pair") {
+            // A peer from before pairing existed. One already confirmed
+            // (trusted under 0.8) keeps working; one that is not cannot be
+            // paired until it is updated.
+            syncAllowed = localPaired
+            pairing = localPaired ? .none : .needsUpdate
+            onLog?("\(hex.prefix(8)) has no pairing: sync allowed=\(syncAllowed)")
+            return true
+        }
+        if localPaired && peerSaysPaired == true {
+            syncAllowed = true
+            return true
+        }
+        guard PairingAttempts.tryBegin(hex) else {
+            onLog?("\(hex.prefix(8)) used every pairing attempt, no longer trusted")
+            untrust(hex)
+            close()
+            return false
+        }
+        pairing = .exchanging
+        committer = Pairing.isCommitter(localDidHex: localDidHex, peerDidHex: hex)
+        onLog?("pairing with \(hex.prefix(8)), we \(committer ? "commit" : "respond")")
+        if committer {
+            let nonce = Pairing.newNonce()
+            myNonce = nonce
+            let (low, high) = orderedDids()
+            send(Codec.encodePair(.pairCommit,
+                                  value: Pairing.commit(committerNonce: nonce, lowDid: low, highDid: high)))
+        }
+        return true
+    }
+
+    private func orderedDids() -> (low: Data, high: Data) {
+        let peer = peerDid ?? Data()
+        return Pairing.isCommitter(localDidHex: localDidHex, peerDidHex: peerHex)
+            ? (localDid, peer) : (peer, localDid)
+    }
+
+    /// Any pairing frame that arrives out of turn closes the connection:
+    /// the exchange is only sound if each step happens once, in order.
+    private func handlePairing(_ type: MessageType, _ cbor: CBOR) {
+        func fail(_ why: String) { onLog?("pairing: \(why), closing"); close() }
+        let (low, high) = orderedDids()
+        switch type {
+        case .pairCommit:
+            guard pairing == .exchanging, !committer, peerCommit == nil,
+                  let c = Codec.decodePairValue(cbor, key: "commit") else { return fail("unexpected PairCommit") }
+            peerCommit = c
+            let nonce = Pairing.newNonce()
+            myNonce = nonce
+            send(Codec.encodePair(.pairNonce, value: nonce))
+        case .pairNonce:
+            guard pairing == .exchanging, committer, let mine = myNonce, peerNonce == nil,
+                  let n = Codec.decodePairValue(cbor, key: "nonce") else { return fail("unexpected PairNonce") }
+            peerNonce = n
+            send(Codec.encodePair(.pairReveal, value: mine))
+            pairingCode = Pairing.code(lowDid: low, highDid: high, committerNonce: mine, responderNonce: n)
+            pairing = .awaitingUser
+            onLog?("pairing code ready for \(peerHex.prefix(8))")
+            onPairingChanged?()
+        case .pairReveal:
+            guard pairing == .exchanging, !committer, let c = peerCommit, let mine = myNonce,
+                  let n = Codec.decodePairValue(cbor, key: "nonce") else { return fail("unexpected PairReveal") }
+            guard Pairing.sameBytes(Pairing.commit(committerNonce: n, lowDid: low, highDid: high), c) else {
+                return fail("PairReveal does not match its commitment")
+            }
+            peerNonce = n
+            pairingCode = Pairing.code(lowDid: low, highDid: high, committerNonce: n, responderNonce: mine)
+            pairing = .awaitingUser
+            onLog?("pairing code ready for \(peerHex.prefix(8))")
+            onPairingChanged?()
+        case .pairConfirm:
+            guard pairingCode != nil, !remoteConfirmed else { return fail("unexpected PairConfirm") }
+            remoteConfirmed = true
+            if localConfirmed { completePairing() }
+        case .pairCancel:
+            onLog?("\(peerHex.prefix(8)) cancelled pairing")
+            untrust(peerHex)
+            close()
+        default:
+            break
+        }
+    }
+
+    /// The user says the code matches the one on the other device.
+    func confirmPairing() {
+        guard pairing == .awaitingUser, !localConfirmed else { return }
+        localConfirmed = true
+        pairing = .awaitingPeer
+        onLog?("pairing confirmed here for \(peerHex.prefix(8))")
+        send(Codec.encodePair(.pairConfirm))
+        if remoteConfirmed { completePairing() } else { onPairingChanged?() }
+    }
+
+    /// The user says the codes differ, or changed their mind.
+    func cancelPairing() {
+        let hex = peerHex
+        onLog?("pairing cancelled here for \(hex.prefix(8))")
+        untrust(hex)
+        connection.send(content: Codec.encodePair(.pairCancel), completion: .contentProcessed { [weak self] _ in
+            self?.close()
+        })
+    }
+
+    private func completePairing() {
+        let hex = peerHex
+        trustStore.confirm(didHex: hex)
+        syncAllowed = true
+        pairing = .none
+        pairingCode = nil
+        PairingAttempts.reset(hex)
+        onLog?("paired with \(hex.prefix(8))")
+        onPairingChanged?()
+    }
+
+    private func untrust(_ hex: String) {
+        trustStore.remove(didHex: hex)
+        syncAllowed = false
+        pairing = .none
+        pairingCode = nil
+        onUntrusted?(hex)
+    }
+
+    private func handleItemFrame(_ type: MessageType, _ cbor: CBOR) {
+        switch type {
         case .clipboardItem:
             guard let item = Codec.decodeClipboardItem(cbor) else { return }
             if !StreamAssembler.needsAssembly(item) { onItem?(item); return }
@@ -300,10 +503,6 @@ final class PeerConnection {
                 onLog?("streamed item complete (\(done.formats.count) formats)")
                 onItem?(done)
             }
-        case .ping:
-            send(Codec.encodePong())
-        case .pong:
-            break
         default:
             break
         }

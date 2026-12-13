@@ -75,8 +75,19 @@
                         <TextBlock Text="Settings…" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
-                <!-- Between Settings and Quit. Pauses sending only: items from
-                     peers still arrive while this is on. -->
+                <!-- The manual send: what there is to press when automatic
+                     sending is off, and a re-send when it is on. Also on
+                     Ctrl+Alt+Shift+V. -->
+                <Button Click="OnSendNow" HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Left" Padding="12,8"
+                        AutomationProperties.Name="Send Clipboard Now">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <FontIcon Glyph="&#xE724;" FontSize="15"/>
+                        <TextBlock Text="Send Clipboard Now" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+                <!-- Pauses both directions: nothing is sent, and nothing a
+                     peer sends is applied, while this is on. -->
                 <Button x:Name="PauseButton" Click="OnTogglePause"
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Left" Padding="12,8">

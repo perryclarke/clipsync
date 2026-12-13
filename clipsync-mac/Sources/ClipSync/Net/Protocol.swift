@@ -22,6 +22,10 @@ struct ClipboardItem {
     var tsMs: UInt64
     var formats: [ClipFormat]
     var hint: String?
+    /// The owner of this copy marked it private (a password manager's).
+    /// Sent only when the sender has chosen to sync such copies; a receiver
+    /// writes it so that it stays out of clipboard history. PROTOCOL.md §6.2.
+    var sensitive: Bool = false
 
     /// Canonical hash used for loop suppression. Hashes the sorted
     /// (mime,bytes) pairs; seq/ts/origin are excluded so a receiver that
@@ -54,6 +58,13 @@ enum MessageType: UInt8 {
     case protocolError = 10
     // 3, 4, 7 and 10 are reserved and unimplemented; 128–131 were reserved
     // for an enrollment that was never built. See PROTOCOL.md.
+
+    // Pairing, PROTOCOL.md §7.
+    case pairCommit = 200
+    case pairNonce = 201
+    case pairReveal = 202
+    case pairConfirm = 203
+    case pairCancel = 204
 }
 
 enum CodecError: Error { case invalid, oversize, unknownType }
@@ -73,14 +84,36 @@ enum Codec {
         return out
     }
 
-    static func encodeHello(did: Data, name: String, caps: [String], ver: String) -> Data {
+    /// PairCommit, PairNonce and PairReveal each carry one byte string;
+    /// PairConfirm and PairCancel carry nothing.
+    static func encodePair(_ type: MessageType, value: Data? = nil) -> Data {
+        var m: [CBOR: CBOR] = ["t": .unsignedInt(UInt64(type.rawValue))]
+        if let value { m[type == .pairCommit ? "commit" : "nonce"] = .byteString(Array(value)) }
+        return encode(m)
+    }
+
+    static func decodePairValue(_ cbor: CBOR, key: String) -> Data? {
+        guard case let .map(m) = cbor, case let .byteString(b)? = m[.utf8String(key)],
+              b.count == Pairing.nonceBytes else { return nil }
+        return Data(b)
+    }
+
+    /// Whether the peer's Hello says it has confirmed us. Nil if it does
+    /// not say (a peer from before pairing existed).
+    static func decodeHelloPaired(_ cbor: CBOR) -> Bool? {
+        guard case let .map(m) = cbor, case let .boolean(b)? = m["paired"] else { return nil }
+        return b
+    }
+
+    static func encodeHello(did: Data, name: String, caps: [String], ver: String, paired: Bool) -> Data {
         encode([
             "t": .unsignedInt(UInt64(MessageType.hello.rawValue)),
             "v": .unsignedInt(protocolVersion),
             "did": .byteString(Array(did)),
             "name": .utf8String(name),
             "caps": .array(caps.map { .utf8String($0) }),
-            "ver": .utf8String(ver)
+            "ver": .utf8String(ver),
+            "paired": .boolean(paired)
         ])
     }
 
@@ -113,6 +146,7 @@ enum Codec {
             "formats": .array(formats)
         ]
         if let h = item.hint { top["hint"] = .utf8String(h) }
+        if item.sensitive { top["sensitive"] = .boolean(true) }
         return encode(top)
     }
 
@@ -199,6 +233,8 @@ enum Codec {
         }
         var hint: String? = nil
         if case let .utf8String(h)? = m["hint"] { hint = h }
-        return ClipboardItem(seq: seq, originDid: Data(did), tsMs: ts, formats: formats, hint: hint)
+        var item = ClipboardItem(seq: seq, originDid: Data(did), tsMs: ts, formats: formats, hint: hint)
+        if case .boolean(true)? = m["sensitive"] { item.sensitive = true }
+        return item
     }
 }

@@ -24,20 +24,20 @@ final class SyncPauseTests: XCTestCase {
     }
 
     func testDefaultIsSendToEveryone() {
-        XCTAssertTrue(pause.shouldSend(to: peerA))
-        XCTAssertTrue(pause.shouldSend(to: peerB))
+        XCTAssertTrue(pause.shouldSync(with: peerA))
+        XCTAssertTrue(pause.shouldSync(with: peerB))
     }
 
     func testGlobalPauseStopsEveryPeer() {
         pause.globalPaused = true
-        XCTAssertFalse(pause.shouldSend(to: peerA))
-        XCTAssertFalse(pause.shouldSend(to: peerB))
+        XCTAssertFalse(pause.shouldSync(with: peerA))
+        XCTAssertFalse(pause.shouldSync(with: peerB))
     }
 
     func testMuteStopsOnePeerAndLeavesTheOthers() {
         pause.setMuted(peerA, muted: true)
-        XCTAssertFalse(pause.shouldSend(to: peerA))
-        XCTAssertTrue(pause.shouldSend(to: peerB))
+        XCTAssertFalse(pause.shouldSync(with: peerA))
+        XCTAssertTrue(pause.shouldSync(with: peerB))
     }
 
     /// The two gates are independent: un-muting a peer while globally
@@ -46,7 +46,7 @@ final class SyncPauseTests: XCTestCase {
         pause.setMuted(peerA, muted: true)
         pause.globalPaused = true
         pause.setMuted(peerA, muted: false)
-        XCTAssertFalse(pause.shouldSend(to: peerA))
+        XCTAssertFalse(pause.shouldSync(with: peerA))
     }
 
     /// …and resuming globally leaves a muted peer muted.
@@ -54,14 +54,14 @@ final class SyncPauseTests: XCTestCase {
         pause.setMuted(peerA, muted: true)
         pause.globalPaused = true
         pause.globalPaused = false
-        XCTAssertFalse(pause.shouldSend(to: peerA))
-        XCTAssertTrue(pause.shouldSend(to: peerB))
+        XCTAssertFalse(pause.shouldSync(with: peerA))
+        XCTAssertTrue(pause.shouldSync(with: peerB))
     }
 
     func testDidsCompareCaseInsensitively() {
         pause.setMuted(peerA.uppercased(), muted: true)
         XCTAssertTrue(pause.isMuted(peerA))
-        XCTAssertFalse(pause.shouldSend(to: peerA.uppercased()))
+        XCTAssertFalse(pause.shouldSync(with: peerA.uppercased()))
     }
 
     /// The persistence asymmetry: a mute survives a relaunch, a global
@@ -74,8 +74,8 @@ final class SyncPauseTests: XCTestCase {
         let reloadedPause = SyncPause(settings: reloadedSettings)
         XCTAssertFalse(reloadedPause.globalPaused)
         XCTAssertTrue(reloadedPause.isMuted(peerA))
-        XCTAssertFalse(reloadedPause.shouldSend(to: peerA))
-        XCTAssertTrue(reloadedPause.shouldSend(to: peerB))
+        XCTAssertFalse(reloadedPause.shouldSync(with: peerA))
+        XCTAssertTrue(reloadedPause.shouldSync(with: peerB))
     }
 
     func testMutingIsIdempotent() {

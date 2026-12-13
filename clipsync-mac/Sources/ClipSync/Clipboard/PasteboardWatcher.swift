@@ -76,6 +76,21 @@ final class PasteboardWatcher {
         guard current != lastChangeCount else { return }
         lastChangeCount = current
 
+        consider(change: current, windowStart: windowStart, windowEnd: now, manual: false)
+    }
+
+    /// Send what is on the pasteboard now, because the user asked: the
+    /// Send Clipboard Now command. It overrides the two things that are
+    /// about *not being asked* — automatic sending being off, and the copy
+    /// having come from an excluded app — and nothing else.
+    func sendNow() {
+        let now = Date()
+        consider(change: pasteboard.changeCount, windowStart: now, windowEnd: now, manual: true)
+    }
+
+    private func consider(change current: Int, windowStart: Date, windowEnd now: Date, manual: Bool) {
+        let policy = settings.content
+
         // Every exit below logs. "No line" must never be the evidence for
         // anything, because it is indistinguishable from the change never
         // reaching this method.
@@ -84,12 +99,17 @@ final class PasteboardWatcher {
         // Our own write of a remote item, recognised by the marker type the
         // writer adds. Checked before anything is read: it is the common
         // case on a receiving machine, and it needs no bytes and no hash.
-        if FormatSelection.isOwnWrite(types) {
+        if FormatSelection.isOwnWrite(types) && !manual {
             Log.write("PasteboardWatcher: change #%d is our own write, not sending", current)
             return
         }
-        if FormatSelection.isConcealed(types) {
+        let concealed = FormatSelection.isConcealed(types)
+        if concealed && !policy.syncPrivate {
             Log.write("PasteboardWatcher: change #%d is marked concealed or transient, not sending", current)
+            return
+        }
+        if !policy.autoSend && !manual {
+            Log.write("PasteboardWatcher: change #%d held, automatic sending is off", current)
             return
         }
         if hasRecipients?() == false {
@@ -97,7 +117,7 @@ final class PasteboardWatcher {
             return
         }
 
-        guard let item = snapshot() else {
+        guard var item = snapshot(policy: policy) else {
             // A change with nothing readable is worth one line: without it,
             // a denied pasteboard read is indistinguishable from no copy
             // ever happening.
@@ -107,7 +127,8 @@ final class PasteboardWatcher {
 
         // Second line of loop suppression, for a write of ours that came
         // back without its marker (a clipboard manager re-publishing it).
-        if writer?.consumeRecentWrite(matching: item.canonicalHash) == true {
+        item.sensitive = concealed
+        if !manual, writer?.consumeRecentWrite(matching: item.canonicalHash) == true {
             Log.write("PasteboardWatcher: change #%d matches a recent write of ours, not sending", current)
             return
         }
@@ -116,17 +137,18 @@ final class PasteboardWatcher {
         // clipboard and clipboard history, and deliberately stays there.
         let decision = SuppressionPolicy.decide(ring: foreground, settings: settings,
                                                 windowStart: windowStart, windowEnd: now)
-        if decision.suppress {
+        if decision.suppress && !manual {
             Log.write("PasteboardWatcher: suppressed item from %@ (%d formats)",
                   decision.source?.displayName ?? "?", item.formats.count)
             return
         }
-        Log.write("PasteboardWatcher: sending item (%d formats)", item.formats.count)
+        Log.write("PasteboardWatcher: sending item (%d formats%@%@)", item.formats.count,
+              item.sensitive ? ", marked private" : "", manual ? ", on request" : "")
 
         onLocalCopy?(item)
     }
 
-    private func snapshot() -> ClipboardItem? {
+    private func snapshot(policy: ContentPolicy) -> ClipboardItem? {
         guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return nil }
         // Types in pasteboard order across items, each remembering the item
         // that holds it so the read goes to the right one.
@@ -140,6 +162,7 @@ final class PasteboardWatcher {
         }
         let formats = FormatSelection.select(
             types: types,
+            textOnly: policy.textOnly,
             includePrivate: recipientsTakePrivateTypes?() ?? true,
             read: { owners[$0]?.data(forType: NSPasteboard.PasteboardType($0)) },
             tiffToPng: { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })

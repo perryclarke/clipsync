@@ -32,7 +32,9 @@ internal sealed record TrayState(
     bool Paused,
     Func<string, bool> IsMuted,
     IReadOnlyList<HiddenPeer> Hidden,
-    IReadOnlyList<Settings.AppIdentity> Excluded);
+    IReadOnlyList<Settings.AppIdentity> Excluded,
+    ContentPolicy? Content = null,
+    IReadOnlyList<Security.TrustStore.Entry>? Trusted = null);
 
 /// What the UIs can do. The menu uses the first few; the rest exist for
 /// the window's settings groups.
@@ -49,14 +51,21 @@ internal sealed record TrayActions(
     Action<bool> SetStartAtLogin,
     Action StartOver,
     Action<bool> SetDebugLogging,
-    Action CopyLogCommand);
+    Action CopyLogCommand,
+    Action<ContentPolicy>? SetContent = null,
+    Action? SendNow = null,
+    Action<string>? Forget = null,
+    Action<string>? ConfirmPairing = null,
+    Action<string>? CancelPairing = null);
 
 /// Builds the tray menu: the right-click fallback, not the primary UI.
 ///
 /// The app window (see WindowModel) is where devices are trusted, paused
 /// and hidden. This menu exists for two reasons: hosts that never route
 /// Activate still need a way to open the window, and pause/quit should
-/// stay one click away. It is deliberately three items — everything
+/// stay one click away, as should Send Clipboard Now — on Linux the menu
+/// is that command's shortcut, since a global hot key is not something a
+/// Wayland client can register. It is deliberately a handful of items — everything
 /// arriving over dbusmenu renders as a flat list of one-shot actions that
 /// closes on every click (GNOME's AppIndicator extension; the richer
 /// shapes were tried and don't work, see the design doc), so anything
@@ -65,6 +74,8 @@ internal sealed class TrayMenu
 {
     private readonly Dictionary<int, MenuItem> _byId = new();
     private int _nextId;
+
+    public const string SendNowLabel = "Send Clipboard Now";
 
     public MenuItem Root { get; private set; } = new();
     public bool Paused { get; private set; }
@@ -91,7 +102,7 @@ internal sealed class TrayMenu
         Paused = state.Paused;
         var hidden = state.Hidden.Select(h => h.DidHex.ToLowerInvariant()).ToHashSet();
         NeedsAttention = state.Peers.Any(
-            p => p.State == PeerState.Pending && p.Knocked
+            p => PeerRegistry.NeedsAnswer(p)
                  && !hidden.Contains(p.DidHex.ToLowerInvariant()));
 
         var root = New(new MenuItem());
@@ -100,6 +111,12 @@ internal sealed class TrayMenu
         {
             Label = "Settings…",
             Activate = actions.OpenWindow,
+        }));
+
+        root.Children.Add(New(new MenuItem
+        {
+            Label = SendNowLabel,
+            Activate = () => actions.SendNow?.Invoke(),
         }));
 
         root.Children.Add(New(new MenuItem

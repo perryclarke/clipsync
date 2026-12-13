@@ -369,6 +369,17 @@ internal sealed unsafe class XSelection : IDisposable
 
     public bool OwnsClipboard => _owned != null;
 
+    /// The window that currently owns CLIPBOARD, or 0 if nothing does.
+    public uint ClipboardOwner()
+    {
+        IntPtr e;
+        var r = xcb_get_selection_owner_reply(_c, xcb_get_selection_owner(_c, AClipboard), &e);
+        if (r == null) { Check(); return 0; }
+        var owner = r->owner;
+        NativeMemory.Free(r);
+        return owner;
+    }
+
     private void ServeRequest(SelectionRequestEvent req)
     {
         uint property = req.property != AtomNone ? req.property : req.target;

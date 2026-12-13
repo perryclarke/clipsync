@@ -61,7 +61,7 @@ final class AppCoordinator: ObservableObject {
     /// for every stranger's ClipSync, with nothing the user wants to do
     /// about it. Those still get a row and a Trust button.
     var needsAttention: Bool {
-        visiblePeers.contains { $0.state == .pending && $0.knocked }
+        visiblePeers.contains { $0.needsAnswer }
     }
 
     var statusBadge: StatusIcon.Badge {
@@ -113,12 +113,18 @@ final class AppCoordinator: ObservableObject {
             self?.writer.apply(item)
         }
         peers.onChange = { [weak self] list in
-            Task { @MainActor in self?.peerList = list }
+            Task { @MainActor in
+                self?.peerList = list
+                // Pairing completing or being cancelled changes the trust
+                // store from under the list in Settings.
+                self?.refreshTrustedDevices()
+            }
         }
 
         // The send gate: one predicate covering the global pause and the
         // per-peer mutes. The registry never learns what a pause is.
-        peers.shouldSendTo = { [syncPause] didHex in syncPause.shouldSend(to: didHex) }
+        peers.shouldSyncWith = { [syncPause] didHex in syncPause.shouldSync(with: didHex) }
+        peers.maxItemBytes = { [settings] in settings.content.maxItemBytes }
         syncPause.onChange = { [weak self] in
             Task { @MainActor in self?.refreshPauseState() }
         }
@@ -126,14 +132,64 @@ final class AppCoordinator: ObservableObject {
         refreshPauseState()
         excludedApps = settings.excluded
         hiddenPeers = settings.hidden
+        content = settings.content
+        trustedDevices = trustStore.all().sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         debugLogging = Log.isEnabled
+
+        SendNowHotKey.shared.install { [weak self] in
+            Log.write("hot key: send clipboard now")
+            self?.sendClipboardNow()
+        }
 
         foreground.start()
         watcher.start()
         discovery.start()
     }
 
-    func trust(didHex: String) { peers.trust(didHex: didHex) }
+    func trust(didHex: String) {
+        peers.trust(didHex: didHex)
+        refreshTrustedDevices()
+    }
+
+    func confirmPairing(_ didHex: String) {
+        peers.confirmPairing(didHex: didHex)
+    }
+
+    func cancelPairing(_ didHex: String) {
+        peers.cancelPairing(didHex: didHex)
+        refreshTrustedDevices()
+    }
+
+    // MARK: Trusted devices
+
+    @Published var trustedDevices: [TrustStore.Entry] = []
+
+    private func refreshTrustedDevices() {
+        trustedDevices = trustStore.all()
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Stop trusting one device. It is disconnected and goes back to being
+    /// an untrusted row; the other device is not told, and simply finds its
+    /// connections refused.
+    func forgetDevice(_ didHex: String) {
+        Log.write("forget device %@", String(didHex.prefix(8)))
+        trustStore.remove(didHex: didHex)
+        peers.forget(didHex: didHex)
+        refreshTrustedDevices()
+    }
+
+    // MARK: Content
+
+    @Published var content = ContentPolicy()
+
+    func setContent(_ policy: ContentPolicy) {
+        settings.content = policy
+        content = settings.content
+    }
+
+    /// The Send Clipboard Now command.
+    func sendClipboardNow() { watcher.sendNow() }
 
     // MARK: Pause / resume
 

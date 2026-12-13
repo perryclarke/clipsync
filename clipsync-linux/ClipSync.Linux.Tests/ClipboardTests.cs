@@ -381,6 +381,9 @@ internal sealed class FakeBackend : IClipboardBackend
     public void SetSelection(IReadOnlyDictionary<string, byte[]> data)
         => LastWrite = new Dictionary<string, byte[]>(data);
     public void Raise(IClipboardOffer offer) => _onSelection?.Invoke(offer);
+    /// What Reoffer presents: the clipboard as it stands.
+    public IClipboardOffer? Current { get; set; }
+    public void Reoffer(Action<IClipboardOffer> onSelection) { if (Current is { } c) onSelection(c); }
     public void Dispose() { }
 }
 

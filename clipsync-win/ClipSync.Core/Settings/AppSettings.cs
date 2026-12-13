@@ -12,6 +12,30 @@ namespace ClipSync.Settings;
 /// the settings list can say more than a hash.
 public sealed record HiddenPeer(string DidHex, string Name);
 
+/// What this device sends, and when. Shared schema with the other two
+/// clients: `textOnly`, `maxItemMB`, `syncPrivate`, `autoSend` at the top
+/// level of settings.json, every one optional.
+///
+/// TextOnly: send plain text and nothing else. MaxItemMB: largest item this
+/// device will send, one of Sizes. SyncPrivate: send copies their owner
+/// marked private (a password manager's), flagged so the receiver keeps
+/// them out of its clipboard history; off, such a copy is not sent at all.
+/// AutoSend: send every copy as it is made; off, nothing goes until Send
+/// Clipboard Now.
+public sealed record ContentPolicy(bool TextOnly = false, int MaxItemMB = ContentPolicy.DefaultSizeMB,
+                                   bool SyncPrivate = false, bool AutoSend = true)
+{
+    public const int DefaultSizeMB = 25;
+    public static readonly int[] Sizes = { 1, 10, 25, 100 };
+
+    public ulong MaxItemBytes => (ulong)MaxItemMB * 1024 * 1024;
+
+    /// A hand-edited value snaps to the nearest offered size, so the picker
+    /// always has a selection and the wire cap (100) is never exceeded.
+    public static int NearestSize(int? mb) =>
+        mb is { } v ? Sizes.MinBy(s => Math.Abs((long)s - v)) : DefaultSizeMB;
+}
+
 /// User preferences, stored as plain JSON in %LOCALAPPDATA%\ClipSync.
 /// Unlike the trust store this is not secret, and being hand-editable is
 /// a feature. A corrupt file degrades to defaults rather than throwing,
@@ -24,15 +48,32 @@ public sealed class AppSettings
     private readonly List<AppIdentity> _excluded;
     private readonly List<string> _pausedPeers;
     private readonly List<HiddenPeer> _hidden;
+    private ContentPolicy _content;
     private readonly object _lock = new();
 
     private AppSettings(string path, List<AppIdentity> excluded, List<string> pausedPeers,
-                        List<HiddenPeer> hidden)
+                        List<HiddenPeer> hidden, ContentPolicy content)
     {
         _path = path;
         _excluded = excluded;
         _pausedPeers = pausedPeers;
         _hidden = hidden;
+        _content = content;
+    }
+
+    /// What is sent and how. Read on every copy.
+    public ContentPolicy Content
+    {
+        get { lock (_lock) return _content; }
+        set
+        {
+            lock (_lock)
+            {
+                if (_content == value) return;
+                _content = value;
+                Persist();
+            }
+        }
     }
 
     public static string DefaultPath => Path.Combine(
@@ -46,6 +87,7 @@ public sealed class AppSettings
         var list = new List<AppIdentity>();
         var paused = new List<string>();
         var hidden = new List<HiddenPeer>();
+        var content = new ContentPolicy();
         try
         {
             if (File.Exists(path))
@@ -64,6 +106,11 @@ public sealed class AppSettings
                     if (Normalise(h.Did) is { } key && hidden.TrueForAll(x => x.DidHex != key))
                         hidden.Add(new HiddenPeer(key, h.Name ?? key[..Math.Min(8, key.Length)]));
                 }
+                if (model is not null)
+                    content = new ContentPolicy(model.TextOnly ?? false,
+                                                ContentPolicy.NearestSize(model.MaxItemMB),
+                                                model.SyncPrivate ?? false,
+                                                model.AutoSend ?? true);
             }
         }
         catch (Exception ex)
@@ -73,8 +120,9 @@ public sealed class AppSettings
             list.Clear();
             paused.Clear();
             hidden.Clear();
+            content = new ContentPolicy();
         }
-        return new AppSettings(path, list, paused, hidden);
+        return new AppSettings(path, list, paused, hidden, content);
     }
 
     public IReadOnlyList<AppIdentity> Excluded
@@ -187,6 +235,7 @@ public sealed class AppSettings
             _excluded.Clear();
             _pausedPeers.Clear();
             _hidden.Clear();
+            _content = new ContentPolicy();
             Persist();
         }
     }
@@ -216,6 +265,10 @@ public sealed class AppSettings
                     Did = h.DidHex,
                     Name = h.Name,
                 }).ToList(),
+                TextOnly = _content.TextOnly,
+                MaxItemMB = _content.MaxItemMB,
+                SyncPrivate = _content.SyncPrivate,
+                AutoSend = _content.AutoSend,
             };
 
             var dir = System.IO.Path.GetDirectoryName(_path);
@@ -264,6 +317,11 @@ public sealed class AppSettings
         public List<Entry> ExcludedApps { get; set; } = new();
         public List<string> PausedPeers { get; set; } = new();
         public List<HiddenEntry> HiddenPeers { get; set; } = new();
+        public bool? TextOnly { get; set; }
+        [JsonPropertyName("maxItemMB")]
+        public int? MaxItemMB { get; set; }
+        public bool? SyncPrivate { get; set; }
+        public bool? AutoSend { get; set; }
 
         public sealed class Entry
         {

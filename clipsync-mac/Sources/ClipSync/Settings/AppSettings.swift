@@ -8,6 +8,35 @@ struct HiddenPeer: Equatable {
     let name: String
 }
 
+/// What this device sends, and when. Shared schema with the other two
+/// clients: `textOnly`, `maxItemMB`, `syncPrivate`, `autoSend` at the top
+/// level of settings.json, every one optional.
+struct ContentPolicy: Equatable {
+    /// Send plain text and nothing else.
+    var textOnly = false
+    /// Largest item this device will send. One of `sizes`.
+    var maxItemMB = ContentPolicy.defaultSizeMB
+    /// Send copies their owner marked private (a password manager's), flagged
+    /// so the receiver keeps them out of its clipboard history. Off: such a
+    /// copy is not sent at all.
+    var syncPrivate = false
+    /// Send every copy as it is made. Off: nothing goes until Send Clipboard
+    /// Now.
+    var autoSend = true
+
+    static let sizes = [1, 10, 25, 100]
+    static let defaultSizeMB = 25
+
+    var maxItemBytes: UInt64 { UInt64(maxItemMB) * 1024 * 1024 }
+
+    /// A hand-edited value snaps to the nearest offered size, so the picker
+    /// always has a selection and the wire cap (100) is never exceeded.
+    static func nearestSize(_ mb: Int?) -> Int {
+        guard let mb else { return defaultSizeMB }
+        return sizes.min(by: { abs($0 - mb) < abs($1 - mb) }) ?? defaultSizeMB
+    }
+}
+
 /// User preferences, stored as plain JSON at
 /// `~/Library/Application Support/ClipSync/settings.json`, alongside
 /// `trust.plist`. Same schema as the Windows side (`excludedApps` +
@@ -26,14 +55,16 @@ final class AppSettings {
     private var excludedList: [AppIdentity]
     private var pausedList: [String]        // lowercase DID hex, de-duplicated
     private var hiddenList: [HiddenPeer]    // lowercase DID hex, de-duplicated
+    private var contentValue: ContentPolicy
     private let lock = NSLock()
 
     private init(url: URL, excluded: [AppIdentity], pausedPeers: [String],
-                 hiddenPeers: [HiddenPeer]) {
+                 hiddenPeers: [HiddenPeer], content: ContentPolicy) {
         self.url = url
         self.excludedList = excluded
         self.pausedList = pausedPeers
         self.hiddenList = hiddenPeers
+        self.contentValue = content
     }
 
     static func defaultURL() -> URL {
@@ -50,6 +81,7 @@ final class AppSettings {
         var excluded: [AppIdentity] = []
         var paused: [String] = []
         var hidden: [HiddenPeer] = []
+        var content = ContentPolicy()
         if FileManager.default.fileExists(atPath: url.path) {
             do {
                 let data = try Data(contentsOf: url)
@@ -79,6 +111,10 @@ final class AppSettings {
                     hidden.append(HiddenPeer(didHex: key,
                                              name: (name?.isEmpty == false ? name! : String(key.prefix(8)))))
                 }
+                content = ContentPolicy(textOnly: model.textOnly ?? false,
+                                        maxItemMB: ContentPolicy.nearestSize(model.maxItemMB),
+                                        syncPrivate: model.syncPrivate ?? false,
+                                        autoSend: model.autoSend ?? true)
             } catch {
                 // Corrupt or unreadable: start empty rather than crashing.
                 Log.write("AppSettings: could not read %@: %@; using defaults",
@@ -86,9 +122,11 @@ final class AppSettings {
                 excluded = []
                 paused = []
                 hidden = []
+                content = ContentPolicy()
             }
         }
-        return AppSettings(url: url, excluded: excluded, pausedPeers: paused, hiddenPeers: hidden)
+        return AppSettings(url: url, excluded: excluded, pausedPeers: paused, hiddenPeers: hidden,
+                           content: content)
     }
 
     // MARK: Excluded apps
@@ -186,6 +224,20 @@ final class AppSettings {
         persistLocked()
     }
 
+    // MARK: Content
+
+    /// What is sent and how. Read on every copy, so it is one value behind
+    /// one lock rather than four accessors.
+    var content: ContentPolicy {
+        get { lock.lock(); defer { lock.unlock() }; return contentValue }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            guard contentValue != newValue else { return }
+            contentValue = newValue
+            persistLocked()
+        }
+    }
+
     /// Forget every preference at once — excluded apps, per-peer pauses and
     /// hidden devices — returning the file to its first-run state. Trust
     /// lives in TrustStore and is the caller's to clear alongside this.
@@ -194,6 +246,7 @@ final class AppSettings {
         excludedList.removeAll()
         pausedList.removeAll()
         hiddenList.removeAll()
+        contentValue = ContentPolicy()
         persistLocked()
     }
 
@@ -217,7 +270,11 @@ final class AppSettings {
                                 name: $0.displayName, path: $0.path)
             },
             pausedPeers: pausedList,
-            hiddenPeers: hiddenList.map { FileModel.HiddenEntry(did: $0.didHex, name: $0.name) }
+            hiddenPeers: hiddenList.map { FileModel.HiddenEntry(did: $0.didHex, name: $0.name) },
+            textOnly: contentValue.textOnly,
+            maxItemMB: contentValue.maxItemMB,
+            syncPrivate: contentValue.syncPrivate,
+            autoSend: contentValue.autoSend
         )
         do {
             let dir = url.deletingLastPathComponent()
@@ -241,13 +298,22 @@ final class AppSettings {
         var excludedApps: [Entry]?
         var pausedPeers: [String]?
         var hiddenPeers: [HiddenEntry]?
+        var textOnly: Bool?
+        var maxItemMB: Int?
+        var syncPrivate: Bool?
+        var autoSend: Bool?
 
         init(version: Int, excludedApps: [Entry], pausedPeers: [String],
-             hiddenPeers: [HiddenEntry]) {
+             hiddenPeers: [HiddenEntry], textOnly: Bool, maxItemMB: Int,
+             syncPrivate: Bool, autoSend: Bool) {
             self.version = version
             self.excludedApps = excludedApps
             self.pausedPeers = pausedPeers
             self.hiddenPeers = hiddenPeers
+            self.textOnly = textOnly
+            self.maxItemMB = maxItemMB
+            self.syncPrivate = syncPrivate
+            self.autoSend = autoSend
         }
 
         struct Entry: Codable {

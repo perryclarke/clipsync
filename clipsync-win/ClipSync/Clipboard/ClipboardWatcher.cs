@@ -44,15 +44,23 @@ public sealed class ClipboardWatcher
         WinClipboard.ContentChanged += async (_, _) =>
         {
             var copiedAt = DateTime.UtcNow;
-            await OnChangedAsync(copiedAt);
+            await OnChangedAsync(copiedAt, manual: false);
         };
     }
 
-    private async Task OnChangedAsync(DateTime copiedAt)
+    /// Send what is on the clipboard now, because the user asked: the Send
+    /// Clipboard Now command. It overrides the two things that are about
+    /// *not being asked* — automatic sending being off, and the copy having
+    /// come from an excluded app — and nothing else. Must be called on the
+    /// UI thread, like every clipboard read.
+    public void SendNow() => _ = OnChangedAsync(DateTime.UtcNow, manual: true);
+
+    private async Task OnChangedAsync(DateTime copiedAt, bool manual)
     {
         try
         {
             var view = WinClipboard.GetContent();
+            var policy = _settings.Content;
 
             // Every exit logs: "no line" must never be the evidence for
             // anything, because it looks the same as the change never
@@ -63,14 +71,20 @@ public sealed class ClipboardWatcher
             // common case on a receiving machine, it needs no bytes and no
             // hash, and unlike the hash it survives Windows handing back an
             // image or HTML in a different encoding from the one written.
-            if (ClipboardMarkers.IsOwnWrite(view))
+            if (ClipboardMarkers.IsOwnWrite(view) && !manual)
             {
                 Identity.Log("ClipboardWatcher: change is our own write, not sending");
                 return;
             }
-            if (await ClipboardMarkers.IsConcealedAsync(view))
+            var concealed = await ClipboardMarkers.IsConcealedAsync(view);
+            if (concealed && !policy.SyncPrivate)
             {
                 Identity.Log("ClipboardWatcher: change is excluded from clipboard history by its owner, not sending");
+                return;
+            }
+            if (!policy.AutoSend && !manual)
+            {
+                Identity.Log("ClipboardWatcher: change held, automatic sending is off");
                 return;
             }
             if (HasRecipients is { } any && !any())
@@ -87,7 +101,8 @@ public sealed class ClipboardWatcher
                 var bytes = System.Text.Encoding.UTF8.GetBytes(s);
                 formats.Add(new ClipFormat("text/plain;charset=utf-8", (ulong)bytes.Length, bytes, null));
             }
-            if (view.Contains(StandardDataFormats.Html))
+            // "Sync text only": plain text, not even its rich siblings.
+            if (!policy.TextOnly && view.Contains(StandardDataFormats.Html))
             {
                 // Windows holds HTML as CF_HTML: the markup wrapped in a
                 // header of byte offsets. On the wire text/html is the
@@ -100,7 +115,7 @@ public sealed class ClipboardWatcher
                     formats.Add(new ClipFormat("text/html", (ulong)bytes.Length, bytes, null));
                 }
             }
-            if (view.Contains(StandardDataFormats.Bitmap))
+            if (!policy.TextOnly && view.Contains(StandardDataFormats.Bitmap))
             {
                 if (await ReadImageAsync(view) is { } image) formats.Add(image);
             }
@@ -116,11 +131,12 @@ public sealed class ClipboardWatcher
                 Identity.Current.Did,
                 (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 formats,
-                null);
+                null,
+                concealed);
 
             // Second line of loop suppression, for a write of ours that came
             // back without its marker (a clipboard manager re-publishing it).
-            if (_writer.ConsumeRecentWrite(item.CanonicalHash()))
+            if (!manual && _writer.ConsumeRecentWrite(item.CanonicalHash()))
             {
                 Identity.Log("ClipboardWatcher: change matches a recent write of ours, not sending");
                 return;
@@ -131,14 +147,15 @@ public sealed class ClipboardWatcher
             // there. An unresolved source app falls open and is sent.
             // The decision itself lives in Core so it can be tested; this
             // call site only logs and returns.
-            if (SuppressionPolicy.ShouldSuppress(_foreground, _settings, copiedAt, out var source))
+            if (SuppressionPolicy.ShouldSuppress(_foreground, _settings, copiedAt, out var source) && !manual)
             {
                 Identity.Log($"ClipboardWatcher: suppressed item from {source!.DisplayName} " +
                              $"({item.Formats.Count} formats)");
                 return;
             }
 
-            Identity.Log($"ClipboardWatcher: sending item ({item.Formats.Count} formats)");
+            Identity.Log($"ClipboardWatcher: sending item ({item.Formats.Count} formats" +
+                         (item.Sensitive ? ", marked private" : "") + (manual ? ", on request" : "") + ")");
             OnLocalCopy?.Invoke(item);
         }
         catch (Exception ex)

@@ -54,6 +54,11 @@ public sealed class ClipboardWriter
                 return;
             }
 
+            // Passed on as it was marked where it was copied, so clipboard
+            // managers here (Klipper, GPaste, CopyQ) leave it alone too.
+            if (item.Sensitive)
+                data[ClipboardFormats.PasswordHintTarget] = "secret"u8.ToArray();
+
             // Stamp before writing, not after: the change event races the
             // return of SetSelection, and a marker added afterwards can lose
             // that race and let our own write echo back to the peer.

@@ -24,6 +24,23 @@ public partial class App : Application
     public AppSettings Settings { get; private set; } = null!;
     public ForegroundTracker Foreground { get; private set; } = null!;
     public SyncPause Pause { get; private set; } = null!;
+    public SendNowHotKey HotKey { get; } = new();
+
+    /// The Send Clipboard Now command, from the tray popup or the hot key.
+    public void SendClipboardNow()
+    {
+        Identity.Log("App: send clipboard now");
+        UIDispatcher.TryEnqueue(() => Watcher.SendNow());
+    }
+
+    /// Stop trusting one device. It is disconnected and goes back to being
+    /// an untrusted row; the other device is not told.
+    public void ForgetDevice(string didHex)
+    {
+        Identity.Log($"App: forget device {didHex[..System.Math.Min(8, didHex.Length)]}");
+        TrustStore.Remove(didHex);
+        Peers.Forget(didHex);
+    }
 
     public App() { InitializeComponent(); }
 
@@ -46,7 +63,8 @@ public partial class App : Application
             Pause = new SyncPause(Settings);
             // Sending is gated per peer; receiving deliberately is not, so a
             // paused device still takes what its peers send it.
-            Peers.ShouldSendTo = did => Pause.ShouldSendTo(did);
+            Peers.ShouldSyncWith = did => Pause.ShouldSyncWith(did);
+            Peers.MaxItemBytes = () => Settings.Content.MaxItemBytes;
 
             Watcher.OnLocalCopy = item => Peers.Broadcast(item);
             Watcher.HasRecipients = () => Peers.HasRecipients;
@@ -59,6 +77,8 @@ public partial class App : Application
 
             Tray = new TrayIcon();
             Tray.Show();
+
+            HotKey.Install(SendClipboardNow);
         }
         catch (System.Exception ex)
         {

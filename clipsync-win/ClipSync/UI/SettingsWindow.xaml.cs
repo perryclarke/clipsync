@@ -116,7 +116,95 @@ public sealed partial class SettingsWindow : Window
         StartupToggle.IsOn = StartupLauncher.IsEnabled();
         _startupInit = false;
 
+        foreach (var mb in ContentPolicy.Sizes) MaxSizeCombo.Items.Add($"{mb} MB");
+        RefreshContent();
+
         RefreshHidden();
+        RefreshTrusted();
+    }
+
+    // MARK: Content
+
+    /// Set while the controls are being loaded from settings, so that
+    /// assigning them does not read as the user changing them.
+    private bool _contentInit;
+
+    private void RefreshContent()
+    {
+        var policy = App.Current.Settings.Content;
+        _contentInit = true;
+        AutoSendToggle.IsOn = policy.AutoSend;
+        TextOnlyToggle.IsOn = policy.TextOnly;
+        SyncPrivateToggle.IsOn = policy.SyncPrivate;
+        MaxSizeCombo.SelectedIndex = Math.Max(0, Array.IndexOf(ContentPolicy.Sizes, policy.MaxItemMB));
+        _contentInit = false;
+    }
+
+    private void SaveContent()
+    {
+        if (_contentInit) return;
+        var index = MaxSizeCombo.SelectedIndex;
+        var current = App.Current.Settings.Content;
+        var policy = new ContentPolicy(
+            TextOnly: TextOnlyToggle.IsOn,
+            MaxItemMB: index >= 0 && index < ContentPolicy.Sizes.Length
+                ? ContentPolicy.Sizes[index] : current.MaxItemMB,
+            SyncPrivate: SyncPrivateToggle.IsOn,
+            AutoSend: AutoSendToggle.IsOn);
+        App.Current.Settings.Content = policy;
+        Security.Identity.Log($"Settings: content policy now {policy}");
+    }
+
+    private void OnContentToggled(object sender, RoutedEventArgs e) => SaveContent();
+
+    private void OnMaxSizeChanged(object sender, SelectionChangedEventArgs e) => SaveContent();
+
+    // MARK: Trusted devices
+
+    public static void RefreshTrustedIfOpen() => _instance?.RefreshTrusted();
+
+    private void RefreshTrusted()
+    {
+        var trusted = App.Current.TrustStore.All()
+            .OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        TrustedExpander.Items.Clear();
+        TrustedExpander.IsEnabled = trusted.Count > 0;
+        if (trusted.Count == 0) TrustedExpander.IsExpanded = false;
+        TrustedExpander.Description = trusted.Count == 0
+            ? "Devices you trust appear here."
+            : $"{trusted.Count} trusted device{(trusted.Count == 1 ? "" : "s")}.";
+
+        foreach (var t in trusted)
+        {
+            var did = t.DidHex.ToLowerInvariant();
+            var name = t.Name;
+            var forget = new Button { Content = "Forget…" };
+            AutomationProperties.SetName(forget, $"Forget {name}");
+            forget.Click += async (_, _) =>
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = $"Forget {name}?",
+                    Content = "This PC will stop syncing with it. To reconnect, trust it again " +
+                              "here and confirm the pairing code on both devices.",
+                    PrimaryButtonText = "Forget",
+                    CloseButtonText = "Cancel",
+                    DefaultButton = ContentDialogButton.Close,
+                    XamlRoot = Content.XamlRoot,
+                };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                App.Current.ForgetDevice(did);
+                RefreshTrusted();
+                TrayPopup.RefreshIfVisible(App.Current.Peers.GetAll());
+                Announce($"Forgot {name}");
+            };
+            TrustedExpander.Items.Add(new CommunityToolkit.WinUI.Controls.SettingsCard
+            {
+                Header = name,
+                Description = did[..Math.Min(8, did.Length)],
+                Content = forget,
+            });
+        }
     }
 
     private bool _startupInit;

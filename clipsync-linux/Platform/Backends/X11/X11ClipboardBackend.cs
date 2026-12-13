@@ -25,6 +25,7 @@ internal sealed class X11ClipboardBackend : IClipboardBackend
     public string Name => "X11Fixes";
 
     private readonly ConcurrentQueue<Dictionary<string, byte[]>> _pendingWrites = new();
+    private readonly ConcurrentQueue<Action<IClipboardOffer>> _pendingReoffers = new();
     private readonly CancellationTokenSource _stop = new();
     private Thread? _thread;
     private Action<IClipboardOffer>? _onSelection;
@@ -62,6 +63,8 @@ internal sealed class X11ClipboardBackend : IClipboardBackend
         _pendingWrites.Enqueue(new Dictionary<string, byte[]>(data));
     }
 
+    public void Reoffer(Action<IClipboardOffer> onSelection) => _pendingReoffers.Enqueue(onSelection);
+
     private void Loop()
     {
         while (!_stop.IsCancellationRequested)
@@ -87,6 +90,19 @@ internal sealed class X11ClipboardBackend : IClipboardBackend
                         var owned = x.OwnClipboard(write);
                         Identity.Log($"X11Fixes: took clipboard ownership " +
                                      $"({write.Count} format(s), ok={owned})");
+                    }
+
+                    while (_pendingReoffers.TryDequeue(out var reoffer))
+                    {
+                        var owner = x.ClipboardOwner();
+                        if (owner == 0 || owner == x.Window)
+                        {
+                            Identity.Log("X11Fixes: nothing of this machine's on the clipboard to send");
+                            continue;
+                        }
+                        var targets = x.ReadTargets();
+                        if (targets.Length == 0) continue;
+                        reoffer(new X11Offer(x, targets, x.IdentifyOwner(owner, out _)));
                     }
 
                     x.Pump(200);

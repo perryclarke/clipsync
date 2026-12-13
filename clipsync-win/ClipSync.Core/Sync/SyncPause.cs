@@ -4,17 +4,18 @@ using ClipSync.Settings;
 
 namespace ClipSync.Sync;
 
-/// Whether this device is currently sending what it copies, and to whom.
+/// Whether this device is currently syncing, and with whom.
 ///
-/// Two independent gates, both of which must be open for an item to go out:
+/// Two independent gates, both of which must be open for an item to go out
+/// or come in:
 /// a global pause covering every peer, and a per-peer mute. They are not one
 /// shared switch -- resuming a single peer must not quietly defeat a global
 /// pause, and resuming globally must not un-mute a peer the user muted on
 /// purpose.
 ///
-/// Only sending is affected. Items from peers still arrive and still land in
-/// the local clipboard while paused; nothing is queued and nothing is
-/// replayed on resume.
+/// Both directions are affected: while paused nothing is sent and nothing a
+/// peer sends is applied. (Until 1.0 a pause was send-only.) Nothing is
+/// queued and nothing is replayed on resume.
 ///
 /// The global pause is deliberately not persisted. It means "not right now",
 /// and an app that came back from a restart still silently not syncing would
@@ -58,8 +59,8 @@ public sealed class SyncPause
         Changed?.Invoke();
     }
 
-    /// The one question the send path asks.
-    public bool ShouldSendTo(string didHex) => !_globalPaused && !IsMuted(didHex);
+    /// The one question the send and receive paths ask.
+    public bool ShouldSyncWith(string didHex) => !_globalPaused && !IsMuted(didHex);
 
     private static string Short(string didHex) =>
         string.IsNullOrEmpty(didHex) ? "(none)" : didHex[..Math.Min(8, didHex.Length)];

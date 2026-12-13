@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using ClipSync.Net;
+using ClipSync.Settings;
 
 namespace ClipSync.Ui;
 
@@ -13,7 +14,13 @@ internal sealed record DeviceRow(
     bool OffersTrust,
     bool OffersSendSwitch,
     bool Sending,
-    bool OffersHide);
+    bool OffersHide,
+    // Pairing (PROTOCOL.md §7). Code is the six digits as shown, "483 921".
+    string? Code = null,
+    bool OffersConfirm = false,
+    bool OffersCancelPairing = false);
+
+internal sealed record TrustedRow(string Did, string Title, string Subtitle);
 
 internal sealed record HiddenRow(string Did, string Title);
 
@@ -25,7 +32,9 @@ internal sealed record WindowContent(
     string Fingerprint,
     IReadOnlyList<DeviceRow> Devices,
     IReadOnlyList<HiddenRow> Hidden,
-    IReadOnlyList<ExcludedRow> Excluded);
+    IReadOnlyList<ExcludedRow> Excluded,
+    ContentPolicy Content,
+    IReadOnlyList<TrustedRow> Trusted);
 
 /// Maps daemon state to the window's rows and wording. Pure on purpose:
 /// GTK is untestable here, and what regresses silently is the shape and
@@ -35,14 +44,45 @@ internal static class WindowModel
 {
     public const string PauseTitle = "Pause Syncing";
     public const string PauseSubtitle =
-        "Nothing is sent while paused. Items from other devices still arrive.";
+        "Nothing is sent or received while paused.";
+    public const string SendNowTitle = "Send Clipboard Now";
+    public const string SendNowSubtitle =
+        "Sends what is on the clipboard, even with automatic sending off.";
+    public const string SendNowButton = "Send";
+
+    public const string ContentTitle = "Content";
+    public const string AutoSendTitle = "Send copies automatically";
+    public const string AutoSendSubtitle =
+        "When off, nothing is sent until you choose Send Clipboard Now.";
+    public const string TextOnlyTitle = "Sync text only";
+    public const string TextOnlySubtitle =
+        "Images, formatted text and files stay on this computer.";
+    public const string MaxSizeTitle = "Largest item to sync";
+    public const string MaxSizeSubtitle = "Anything larger that you copy is not sent.";
+    public const string PrivateTitle = "Sync items marked private";
+    public const string PrivateSubtitle =
+        "Password managers mark what they copy as private. Off, those copies " +
+        "stay on this computer. On, they are sent, and kept out of clipboard " +
+        "history on the devices that receive them.";
+
+    public const string TrustedTitle = "Trusted devices";
+    public const string NoTrusted = "Devices you trust appear here.";
+    public const string ForgetLabel = "Forget…";
+    public const string ForgetConfirm = "Forget";
+    public const string ForgetBody =
+        "This computer will stop syncing with it. To reconnect, trust it " +
+        "again here and confirm the pairing code on both devices.";
+    public static string ForgetHeading(string name) => $"Forget {name}?";
+
+    public const string CodesMatchLabel = "Codes match";
+    public static string SizeLabel(int mb) => $"{mb} MB";
     public const string DevicesTitle = "Devices";
     public const string HiddenTitle = "Hidden devices";
     public const string NoDevices = "No devices found";
     public const string TrustLabel = "Trust";
     public const string ShowLabel = "Show";
     public const string HideTooltip = "Hide this device";
-    public const string SendTooltip = "Send to this device";
+    public const string SendTooltip = "Sync with this device";
 
     public const string ExcludedTitle = "Excluded apps";
     // The first sentence matches the other platforms word for word; the
@@ -107,12 +147,44 @@ internal static class WindowModel
             .Select(a => new ExcludedRow(a.Key, a.DisplayName))
             .ToList();
 
+        var trusted = (state.Trusted ?? Array.Empty<Security.TrustStore.Entry>())
+            .OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(t => new TrustedRow(t.DidHex.ToLowerInvariant(), t.Name,
+                                        t.DidHex[..Math.Min(8, t.DidHex.Length)].ToLowerInvariant()))
+            .ToList();
+
         return new WindowContent(state.Paused, deviceName, fingerprint,
-                                 devices, hidden, excluded);
+                                 devices, hidden, excluded,
+                                 state.Content ?? new ContentPolicy(), trusted);
     }
 
     private static DeviceRow Row(Peer peer, bool muted)
     {
+        if (peer.State == PeerState.Confirming)
+        {
+            // Connected but not paired: the row is about the code and
+            // nothing else, so it offers no sync switch and no hide.
+            var hasCode = peer.PairingCode is not null
+                          && peer.Pairing is PairPhase.AwaitingUser or PairPhase.AwaitingPeer;
+            return new DeviceRow(
+                Did: peer.DidHex,
+                Title: peer.Name,
+                Subtitle: peer.Pairing switch
+                {
+                    PairPhase.NeedsUpdate => $"Update ClipSync on {peer.Name} to pair with it.",
+                    PairPhase.AwaitingUser => $"Check that {peer.Name} shows the same code.",
+                    PairPhase.AwaitingPeer => $"Waiting for {peer.Name} to confirm.",
+                    _ => "Pairing…",
+                },
+                OffersTrust: false,
+                OffersSendSwitch: false,
+                Sending: false,
+                OffersHide: false,
+                Code: hasCode ? Pairing.Display(peer.PairingCode!) : null,
+                OffersConfirm: peer.Pairing == PairPhase.AwaitingUser,
+                OffersCancelPairing: true);
+        }
+
         var pending = peer.State == PeerState.Pending;
         return new DeviceRow(
             Did: peer.DidHex,

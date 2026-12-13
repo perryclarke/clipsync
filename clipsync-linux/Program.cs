@@ -112,7 +112,8 @@ public static class Program
         // The send gate: one predicate folding the global pause and the
         // per-peer mutes together, so the registry never learns what a
         // pause is. Same shape as the mac's AppCoordinator.
-        peers.ShouldSendTo = pause.ShouldSendTo;
+        peers.ShouldSyncWith = pause.ShouldSyncWith;
+        peers.MaxItemBytes = () => settings.Content.MaxItemBytes;
 
         using var clipboard = new X11ClipboardBackend();
         var writer = new ClipboardWriter(clipboard);
@@ -132,7 +133,8 @@ public static class Program
         Action refreshUis = () => { tray.Rebuild(); window.Refresh(); };
         Func<TrayState> uiState = () => new TrayState(peers.GetAll(), pause.GlobalPaused,
                                                       pause.IsMuted, settings.Hidden,
-                                                      settings.Excluded);
+                                                      settings.Excluded, settings.Content,
+                                                      trust.All());
         var uiActions = new TrayActions(
             SetPaused: p => { pause.GlobalPaused = p; refreshUis(); },
             Trust: did =>
@@ -194,7 +196,23 @@ public static class Program
             {
                 writer.CopyLocally(WindowModel.DebugLogCommand);
                 Identity.Log("Settings: copied the journal command");
-            });
+            },
+            SetContent: policy => { settings.Content = policy; refreshUis(); },
+            SendNow: () =>
+            {
+                Identity.Log("Ui: send clipboard now");
+                watcher.SendNow();
+            },
+            // The other device is not told; it simply finds itself refused.
+            Forget: did =>
+            {
+                Identity.Log($"Settings: forget device {did[..Math.Min(8, did.Length)]}");
+                trust.Remove(did);
+                peers.Forget(did);
+                refreshUis();
+            },
+            ConfirmPairing: did => { peers.ConfirmPairing(did); refreshUis(); },
+            CancelPairing: did => { peers.CancelPairing(did); refreshUis(); });
 
         // A second `clipsync` reaches the window through here.
         if (instance is not null) instance.OnOpen = window.Open;

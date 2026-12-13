@@ -42,6 +42,7 @@ enum StreamPlanner {
     }
 
     static func plan(_ item: ClipboardItem, peerStreams: Bool,
+                     maxItemBytes: UInt64 = StreamPlanner.maxItemBytes,
                      nextStreamId: () -> UInt64) -> Result {
         var streams: [OutStream] = []
         var dropped: [Dropped] = []

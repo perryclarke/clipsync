@@ -34,7 +34,14 @@ public static class StreamPlanner
     public sealed record Result(ClipboardItem? WireItem, List<OutStream> Streams, List<DroppedFormat> Dropped);
 
     public static Result Plan(ClipboardItem item, bool peerStreams, Func<ulong> nextStreamId)
+        => Plan(item, peerStreams, nextStreamId, MaxItemBytes);
+
+    /// `maxItemBytes` is the sender's own cap (Settings → Content), never
+    /// above MaxItemBytes, which is the most a receiver will accept.
+    public static Result Plan(ClipboardItem item, bool peerStreams, Func<ulong> nextStreamId,
+                              ulong maxItemBytes)
     {
+        maxItemBytes = Math.Min(maxItemBytes, MaxItemBytes);
         var streams = new List<OutStream>();
         var dropped = new List<DroppedFormat>();
         var kept = new List<ClipFormat>(item.Formats.Count);
@@ -44,10 +51,10 @@ public static class StreamPlanner
         foreach (var f in item.Formats)
         {
             var size = f.Inline is { } d ? (ulong)d.Length : f.Size;
-            if (total + size > MaxItemBytes)
+            if (total + size > maxItemBytes)
             {
                 dropped.Add(new DroppedFormat(f.Mime, size,
-                    $"item would exceed {MaxItemBytes / (1024 * 1024)} MiB"));
+                    $"item would exceed {maxItemBytes / (1024 * 1024)} MiB"));
                 changed = true;
                 continue;
             }

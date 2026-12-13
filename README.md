@@ -45,10 +45,13 @@ produces an arm64 package, but it has never been run on arm64 hardware.
 See *Platform differences on Linux* for the three ways Linux behaves
 differently from the other two.
 
-**Then pair them.** Trust is two-sided. On each machine, open ClipSync
-and click **Trust** on the other; the first side's connection keeps
-failing until the second side trusts too. After that both remember each
-other and reconnect on their own. When a device has actually tried to
+**Then pair them.** On each machine, open ClipSync and click **Trust** on
+the other. When both have, each shows the same six-digit code beside the
+other's name: check that the two match and click **Codes match** on
+both. Nothing is synced until you have. After that both remember each
+other and reconnect on their own. If the codes differ, click **Cancel**:
+something other than your second machine answered. Machines that already
+trusted each other under 0.8 carry on without a code. When a device has actually tried to
 connect and been turned away, the menu-bar / tray icon carries a
 question-mark badge, so you are not left wondering why nothing syncs. A
 device merely seen advertising — a stranger's ClipSync on a shared
@@ -67,8 +70,9 @@ the Linux exceptions noted under *Platform differences on Linux*.
 
 ### Pause / resume
 
-Sending can be paused from the tray / menu-bar menu. **Pause Syncing**
-stops this device sending anything to anybody; the title reads
+Syncing can be paused from the tray / menu-bar menu. **Pause Syncing**
+stops this device sending anything to anybody and applying anything
+anybody sends it; the title reads
 "ClipSync — Paused" (and on Windows the tray tooltip follows), so it is
 visible without opening the menu. A device asking to be trusted
 outranks the pause badge on the icon, since it is the state you can
@@ -78,9 +82,9 @@ while syncing, pause bars while paused, a question mark while a device
 is asking to be trusted. Each known peer also has its own
 pause — a ⏸ / ▶ button on Windows, an entry in the peer's submenu on
 macOS, a switch on the device's row in the ClipSync window on Linux —
-which pauses sending to just that machine. Both are send-only:
-items from peers still arrive and still land in your clipboard while
-paused, and nothing is queued or replayed on resume. A per-peer pause is
+which pauses syncing with just that machine. Both stop both directions
+(until 1.0 a pause was send-only), and nothing is queued or replayed on
+resume. A per-peer pause is
 remembered across restarts; a global one deliberately is not, so a
 reboot can never leave you silently not syncing.
 
@@ -120,6 +124,30 @@ apps are matched by X11 `WM_CLASS`, typed in directly (find one with
 `xprop WM_CLASS` and a click on the window). See *Platform differences
 on Linux* for what this can and cannot match.
 
+### Content settings
+
+Settings → **Content** decides what this device sends. None of it affects
+what it will receive.
+
+- **Send copies automatically.** On by default. Off, nothing is sent
+  until you choose **Send Clipboard Now** from the menu, or press
+  ⌃⌥⌘V (macOS) / Ctrl+Alt+Shift+V (Windows). On Linux the command is in
+  the tray menu and the window; a global shortcut is not something a
+  Wayland app can register. Send Clipboard Now also works with automatic
+  sending on, to re-send, or to send a copy made in an excluded app.
+- **Sync text only.** Images and formatted text stay local.
+- **Largest item to sync.** 1, 10, 25 or 100 MB; 25 by default.
+- **Sync items marked private.** Off by default, so password-manager
+  copies stay where they were made. On, they are sent, and each
+  receiving device keeps them out of its clipboard history.
+
+### Trusted devices
+
+Settings → **Trusted devices** lists every device this one will sync
+with, online or not. **Forget…** removes one: it is disconnected and
+goes back to being an untrusted row, and has to be trusted and
+code-confirmed again to reconnect. The other device is not told.
+
 ### What is and is not synced
 
 Text, rich text (HTML, and RTF where the receiving platform has it) and
@@ -131,7 +159,8 @@ and to nobody else.
 
 Not synced:
 
-- **Anything a password manager marks as secret.** A copy flagged
+- **Anything a password manager marks as secret**, unless you turn on
+  *Sync items marked private*. A copy flagged
   concealed or transient on macOS (`org.nspasteboard.*`), excluded from
   clipboard history on Windows
   (`ExcludeClipboardContentFromMonitorProcessing` and friends), or carrying
@@ -301,16 +330,19 @@ with loop suppression, trust-store persistence, pause/resume, excluded
 apps, and the menu-bar / tray UI are in place and internally consistent
 across all three codebases.
 
-Trust is two-sided TOFU (see `PROTOCOL.md` §7): a newly discovered peer
+Trust is two-sided (see `PROTOCOL.md` §7): a newly discovered peer
 shows as untrusted with a **Trust** button; clicking it on both sides
-pins the peer's key, and future launches reconnect without clicks. The
+pins the peer's key, the code confirms it, and future launches reconnect
+without clicks. The
 name on an untrusted row is whatever that device chose to advertise, so
 on a network you share with strangers check the 8-character fingerprint
-on the row against the one the other machine shows for itself. The list
-of untrusted devices is capped, and a device that leaves the network
-leaves the list.
+on the row against the one the other machine shows for itself. Trusting
+a device only lets it connect; it is the code, confirmed on both, that
+lets it sync (`PROTOCOL.md` §7.2). The list of untrusted devices is
+capped, and a device that leaves the network leaves the list.
 
-Items are synced whole up to **100 MiB**: formats up to 64 KiB travel
+Items are synced whole up to the size you choose (25 MB by default,
+100 MiB at most): formats up to 64 KiB travel
 inline, larger ones (images, big text) are streamed in 1 MiB chunks and
 reassembled on the other side before anything touches the clipboard. If
 an item is over the cap, the sender keeps the formats that fit (in
@@ -326,9 +358,6 @@ Still open:
    at all. Sending file bytes (destination folder, many files, name
    collisions) is a separate piece of work that would reuse the same
    chunk stream.
-2. **Pairing has no code to compare.** See the fingerprint note above.
-3. **A single device cannot be un-trusted.** *Start over* forgets them
-   all.
 
 ## Disclosure
 While I have 40 years experience with C, 30 with C++ and 20 with Objective-C, I have not

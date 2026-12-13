@@ -43,11 +43,14 @@ enum FormatSelection {
 
     /// - Parameters:
     ///   - types: pasteboard types in pasteboard order, duplicates allowed.
+    ///   - textOnly: the user's "Sync text only" setting: plain text and
+    ///     nothing else, not even its rich-text siblings.
     ///   - includePrivate: false when no recipient could use a private type,
     ///     in which case those are not even read.
     ///   - read: the bytes for a type, or nil if the owner yields none.
     ///   - tiffToPng: re-encodes TIFF as PNG, or nil if it cannot.
     static func select(types: [String],
+                       textOnly: Bool = false,
                        includePrivate: Bool,
                        read: (String) -> Data?,
                        tiffToPng: (Data) -> Data?) -> [ClipFormat] {
@@ -59,6 +62,7 @@ enum FormatSelection {
             // A copied file travels as nothing: only its path could be sent,
             // and a path from another machine means nothing there.
             if mime == "application/x-file-url" { continue }
+            if textOnly && mime != "text/plain;charset=utf-8" { continue }
             if isPrivate(mime) && !includePrivate { continue }
             // One pasteboard item can only hold one value per type on the
             // far side, so a repeat could never be written anyway.

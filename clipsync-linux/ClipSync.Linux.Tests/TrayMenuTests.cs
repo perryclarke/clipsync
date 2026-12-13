@@ -10,7 +10,7 @@ namespace ClipSync.Linux.Tests;
 
 /// The tray menu's shape and wording, checked without a bus. Since the app
 /// window became the primary UI this menu is the right-click fallback and
-/// is deliberately three items: Open, Pause, Quit. The D-Bus marshalling
+/// is deliberately short: Settings, Send Clipboard Now, Pause, Quit. The D-Bus marshalling
 /// around it is verified by calling GetLayout on the running daemon.
 public class TrayMenuTests
 {
@@ -50,9 +50,22 @@ public class TrayMenuTests
     /// pauses, and quits. Anything more belongs in the window — dbusmenu
     /// renders as a flat list that closes on every click.
     [Fact]
-    public void MenuIsExactlySettingsPauseQuit()
-        => Assert.Equal(new[] { "Settings…", "Pause Syncing", "Quit ClipSync" },
+    public void MenuIsExactlySettingsSendPauseQuit()
+        => Assert.Equal(new[] { "Settings…", "Send Clipboard Now", "Pause Syncing", "Quit ClipSync" },
                         Labels(Build()));
+
+    /// A device showing a pairing code this user has not answered is
+    /// waiting on them exactly as a knock is.
+    [Fact]
+    public void AnUnansweredPairingCodeNeedsAttention()
+    {
+        var did = new string('a', 64);
+        var asking = new Peer(did, "Mac", PeerState.Confirming, PairingCode: "123456",
+                              Pairing: PairPhase.AwaitingUser);
+        var waiting = asking with { Pairing = PairPhase.AwaitingPeer };
+        Assert.True(Build(peers: new[] { asking }).NeedsAttention);
+        Assert.False(Build(peers: new[] { waiting }).NeedsAttention, "the other user's turn, not ours");
+    }
 
     [Fact]
     public void PauseEntry_TracksState()

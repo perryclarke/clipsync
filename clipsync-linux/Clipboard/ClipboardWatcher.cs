@@ -39,12 +39,20 @@ public sealed class ClipboardWatcher
         _settings = settings;
     }
 
-    public void Start() => _backend.Start(OnSelection);
+    public void Start() => _backend.Start(offer => OnSelection(offer, manual: false));
 
-    private void OnSelection(IClipboardOffer offer)
+    /// Send what is on the clipboard now, because the user asked: the Send
+    /// Clipboard Now command. It overrides the two things that are about
+    /// *not being asked* — automatic sending being off, and the copy having
+    /// come from an excluded app — and nothing else. The backend re-raises
+    /// the current selection, so this runs on its thread like any change.
+    public void SendNow() => _backend.Reoffer(offer => OnSelection(offer, manual: true));
+
+    private void OnSelection(IClipboardOffer offer, bool manual)
     {
         try
         {
+            var policy = _settings.Content;
             var copiedAt = DateTime.UtcNow;
             var available = new HashSet<string>(offer.MimeTypes, StringComparer.Ordinal);
             var formats = new List<ClipFormat>();
@@ -52,9 +60,15 @@ public sealed class ClipboardWatcher
             // Every exit logs: "no line" must never be the evidence for
             // anything, because it looks the same as the change never
             // reaching this method.
-            if (ClipboardFormats.IsConcealed(available, offer.Receive))
+            var concealed = ClipboardFormats.IsConcealed(available, offer.Receive);
+            if (concealed && !policy.SyncPrivate)
             {
                 Identity.Log("ClipboardWatcher: change is marked as a password-manager secret, not sending");
+                return;
+            }
+            if (!policy.AutoSend && !manual)
+            {
+                Identity.Log("ClipboardWatcher: change held, automatic sending is off");
                 return;
             }
             if (HasRecipients is { } any && !any())
@@ -65,6 +79,8 @@ public sealed class ClipboardWatcher
 
             foreach (var canonical in ClipboardFormats.Wanted)
             {
+                // "Sync text only": plain text, not even its rich siblings.
+                if (policy.TextOnly && canonical != ClipboardFormats.Wanted[0]) break;
                 foreach (var target in canonical.SourceTargets)
                 {
                     if (!available.Contains(target)) continue;
@@ -87,11 +103,12 @@ public sealed class ClipboardWatcher
                 _localDid,
                 (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 formats,
-                null);
+                null,
+                concealed);
 
             // Loop suppression first: this change may be the echo of our own
             // write coming back through the compositor's selection bridge.
-            if (_writer.ConsumeRecentWrite(item.CanonicalHash()))
+            if (!manual && _writer.ConsumeRecentWrite(item.CanonicalHash()))
             {
                 Identity.Log($"ClipboardWatcher: suppressed echo of our own write " +
                              $"({formats.Count} format(s))");
@@ -102,7 +119,7 @@ public sealed class ClipboardWatcher
             // machine's clipboard and stays there — excluding an app stops
             // it leaving, it does not stop you pasting locally.
             _source.Set(offer.SourceApp);
-            if (SuppressionPolicy.ShouldSuppress(_source, _settings, copiedAt, out var excluded))
+            if (SuppressionPolicy.ShouldSuppress(_source, _settings, copiedAt, out var excluded) && !manual)
             {
                 Identity.Log($"ClipboardWatcher: not sending item from {excluded!.DisplayName} " +
                              $"({formats.Count} format(s)) — app is excluded");
@@ -111,7 +128,8 @@ public sealed class ClipboardWatcher
 
             Identity.Log($"ClipboardWatcher: local copy seq={item.Seq} " +
                          $"[{string.Join(", ", formats.ConvertAll(f => $"{f.Mime} {f.Size}B"))}]" +
-                         $" source={offer.SourceApp ?? "<unidentifiable>"}");
+                         $" source={offer.SourceApp ?? "<unidentifiable>"}" +
+                         (item.Sensitive ? " marked-private" : "") + (manual ? " on-request" : ""));
 
             OnLocalCopy?.Invoke(item);
         }

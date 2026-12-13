@@ -159,4 +159,63 @@ public class WindowModelTests
         // No file to open on Linux — the journal is the log.
         Assert.Contains("journal", WindowModel.DebugLogSubtitle);
     }
+
+    // ---- pairing rows --------------------------------------------------
+
+    private static Peer Confirming(PairPhase phase, string? code = "483921")
+        => new(new string('c', 64), "Studio Mac", PeerState.Confirming, PairingCode: code, Pairing: phase);
+
+    [Fact]
+    public void ACodeAwaitingThisUser_ShowsItWithBothButtons()
+    {
+        var row = Assert.Single(Build([Confirming(PairPhase.AwaitingUser)]).Devices);
+        Assert.Equal("483 921", row.Code);
+        Assert.True(row.OffersConfirm);
+        Assert.True(row.OffersCancelPairing);
+        Assert.False(row.OffersTrust);
+        Assert.False(row.OffersSendSwitch);
+        Assert.Contains("same code", row.Subtitle);
+    }
+
+    [Fact]
+    public void OnceConfirmedHere_TheRowWaitsAndOnlyOffersCancel()
+    {
+        var row = Assert.Single(Build([Confirming(PairPhase.AwaitingPeer)]).Devices);
+        Assert.Equal("483 921", row.Code);
+        Assert.False(row.OffersConfirm);
+        Assert.True(row.OffersCancelPairing);
+        Assert.StartsWith("Waiting for Studio Mac", row.Subtitle);
+    }
+
+    [Fact]
+    public void BeforeTheExchangeFinishes_ThereIsNoCodeToShow()
+    {
+        var row = Assert.Single(Build([Confirming(PairPhase.Exchanging, code: null)]).Devices);
+        Assert.Null(row.Code);
+        Assert.False(row.OffersConfirm);
+    }
+
+    [Fact]
+    public void APeerTooOldToPair_SaysToUpdateIt()
+    {
+        var row = Assert.Single(Build([Confirming(PairPhase.NeedsUpdate, code: null)]).Devices);
+        Assert.Null(row.Code);
+        Assert.Contains("Update ClipSync on Studio Mac", row.Subtitle);
+    }
+
+    [Fact]
+    public void TrustedDevicesAreListedByNameWithTheirFingerprint()
+    {
+        var state = new TrayState(Array.Empty<Peer>(), false, _ => false,
+            Array.Empty<HiddenPeer>(), Array.Empty<AppIdentity>(),
+            Trusted: new[]
+            {
+                new ClipSync.Security.TrustStore.Entry("BBBBBBBB" + new string('0', 56), "zeta", DateTime.UtcNow),
+                new ClipSync.Security.TrustStore.Entry("aaaaaaaa" + new string('0', 56), "Alpha", DateTime.UtcNow),
+            });
+        var content = WindowModel.Build(state, "penguin", "0a1b2c3d");
+        Assert.Equal(new[] { "Alpha", "zeta" }, content.Trusted.Select(t => t.Title));
+        Assert.Equal("bbbbbbbb", content.Trusted[1].Subtitle);
+        Assert.Equal(new ContentPolicy(), content.Content);
+    }
 }

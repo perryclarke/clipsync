@@ -126,4 +126,32 @@ public class TrustStoreTests
         var mode = File.GetUnixFileMode(Path.Combine(tmp.Dir, "trust.json"));
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
     }
+
+    /// The Trust button alone does not make a device one that is synced
+    /// with: that takes the pairing code, confirmed on both.
+    [Fact]
+    public void TrustIsUnconfirmedUntilConfirmed()
+    {
+        using var tmp = new TempStore();
+        var store = TrustStore.Load(tmp.Store);
+        store.Add("AB", "x");
+        Assert.True(store.Contains("ab"));
+        Assert.False(store.IsConfirmed("ab"));
+        store.Confirm("ab");
+        Assert.True(TrustStore.Load(tmp.Store).IsConfirmed("ab"));
+    }
+
+    /// A trust file written by 0.8 has no Unconfirmed field. Those devices
+    /// were trusted before pairing existed and must stay trusted.
+    [Fact]
+    public void AnEntryFromBeforePairingReadsAsConfirmed()
+    {
+        using var tmp = new TempStore();
+        tmp.Store.Save("trust.json", Encoding.UTF8.GetBytes(
+            """{"ab":{"DidHex":"ab","Name":"old","AddedAt":"2026-08-01T00:00:00Z"}}"""));
+        var store = TrustStore.Load(tmp.Store);
+        Assert.True(store.Contains("ab"));
+        Assert.True(store.IsConfirmed("ab"));
+        Assert.False(store.IsConfirmed("cd"));
+    }
 }

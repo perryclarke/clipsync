@@ -94,6 +94,6 @@ final class MessageTypeTests: XCTestCase {
     func testATypeAbove255IsNotTruncatedIntoAKnownOne() {
         XCTAssertNil(Codec.messageType(.map(["t": .unsignedInt(257)])))   // 257 & 0xff == Hello
         XCTAssertEqual(Codec.messageType(.map(["t": .unsignedInt(1)])), .hello)
-        XCTAssertNil(Codec.messageType(.map(["t": .unsignedInt(200)])))
+        XCTAssertNil(Codec.messageType(.map(["t": .unsignedInt(199)])))
     }
 }

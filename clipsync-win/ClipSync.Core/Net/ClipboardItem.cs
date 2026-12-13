@@ -16,7 +16,11 @@ public sealed record ClipboardItem(
     byte[] OriginDid,
     ulong TsMs,
     List<ClipFormat> Formats,
-    string? Hint)
+    string? Hint,
+    // The owner of this copy marked it private (a password manager's). Sent
+    // only when the sender has chosen to sync such copies; a receiver writes
+    // it so that it stays out of clipboard history. PROTOCOL.md §6.2.
+    bool Sensitive = false)
 {
     /// <summary>Canonical hash used for loop suppression. Must match
     /// the macOS implementation byte-for-byte.</summary>

@@ -27,6 +27,29 @@ public sealed class PeerConnection
     /// turned away. Carries its did, so the registry can show the device and
     /// offer a Trust button instead of letting it bounce off unseen.
     public Action<string>? OnRefused;
+    /// Pairing moved on: a code appeared, the user or the peer confirmed, or
+    /// the link became allowed to sync.
+    public Action? OnPairingChanged;
+    /// Pairing was cancelled, by either side or by running out of attempts.
+    /// The peer has been removed from the trust store; carries its did.
+    public Action<string>? OnUntrusted;
+
+    /// Whether clipboard items may cross this link. False until both
+    /// devices have confirmed each other (PROTOCOL.md §7): a connection to
+    /// a peer that is trusted but not yet confirmed exists only so the
+    /// pairing code can be exchanged.
+    public bool SyncAllowed { get { lock (_pairLock) return _syncAllowed; } }
+    public PairPhase Pairing { get { lock (_pairLock) return _phase; } }
+    /// The six digits to show, once the exchange has produced them.
+    public string? PairingCode { get { lock (_pairLock) return _code; } }
+
+    private readonly object _pairLock = new();
+    private bool _syncAllowed;
+    private PairPhase _phase = PairPhase.None;
+    private string? _code;
+    private bool _committer;
+    private byte[]? _myNonce, _peerCommit, _peerNonce;
+    private bool _localConfirmed, _remoteConfirmed;
 
     public byte[]? PeerDid { get; private set; }
     public string? PeerName { get; private set; }
@@ -45,7 +68,14 @@ public sealed class PeerConnection
     private readonly TrustStore _trust;
     private readonly PeerRole _role;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private SslStream? _ssl;
+    /// The authenticated byte stream: the SslStream in the product. Typed as
+    /// Stream for the one test seam below.
+    private Stream? _ssl;
+    /// Set only by the test constructor: the peer did to assume, with the
+    /// TLS handshake skipped. .NET cannot do TLS 1.3 on macOS, where the
+    /// tests are also run, and everything above the handshake — framing,
+    /// pairing, the sync gate — is the same either way.
+    private readonly byte[]? _preverifiedPeerDid;
     private byte[]? _verifiedDid;
     private HashSet<string> _peerCaps = new(StringComparer.Ordinal);
     private DateTime _lastRx = DateTime.UtcNow;
@@ -66,7 +96,7 @@ public sealed class PeerConnection
     /// on the far side.
     private long _sendGeneration;
 
-    public static readonly string[] LocalCaps = { "text", "image", "rich", "stream" };
+    public static readonly string[] LocalCaps = { "text", "image", "rich", "stream", "pair" };
 
     /// One ping per 30 s is the only traffic an idle link carries, and the
     /// only keepalive: TCP keepalive on top of it was a second timer doing
@@ -89,6 +119,13 @@ public sealed class PeerConnection
         _role = role;
     }
 
+    internal PeerConnection(TcpClient tcp, Identity identity, TrustStore trust, PeerRole role,
+                            byte[] preverifiedPeerDid)
+        : this(tcp, identity, trust, role)
+    {
+        _preverifiedPeerDid = preverifiedPeerDid;
+    }
+
     public void Start() => _ = RunAsync();
 
     public void Close()
@@ -103,8 +140,20 @@ public sealed class PeerConnection
         try
         {
             Identity.Log($"PeerConnection.Run: role={_role}, remote={_tcp.Client.RemoteEndPoint}");
-            _ssl = new SslStream(_tcp.GetStream(), leaveInnerStreamOpen: false,
+            if (_preverifiedPeerDid is not null)
+            {
+                _ssl = _tcp.GetStream();
+                _verifiedDid = _preverifiedPeerDid;
+                PeerDid = _verifiedDid;
+                await SendHelloAsync();
+                _ = PingLoopAsync();
+                await ReadLoopAsync();
+                return;
+            }
+
+            var ssl = new SslStream(_tcp.GetStream(), leaveInnerStreamOpen: false,
                 userCertificateValidationCallback: ValidatePeer);
+            _ssl = ssl;
 
             using var handshakeCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             if (_role == PeerRole.Client)
@@ -115,7 +164,7 @@ public sealed class PeerConnection
                     ClientCertificates = new X509CertificateCollection { _identity.TlsCertificate },
                     EnabledSslProtocols = SslProtocols.Tls13,
                 };
-                await _ssl.AuthenticateAsClientAsync(opts, handshakeCts.Token);
+                await ssl.AuthenticateAsClientAsync(opts, handshakeCts.Token);
             }
             else
             {
@@ -125,7 +174,7 @@ public sealed class PeerConnection
                     ClientCertificateRequired = true,
                     EnabledSslProtocols = SslProtocols.Tls13,
                 };
-                await _ssl.AuthenticateAsServerAsync(opts, handshakeCts.Token);
+                await ssl.AuthenticateAsServerAsync(opts, handshakeCts.Token);
             }
 
             // The pinned cert, not the (unauthenticated) Hello message, is
@@ -133,7 +182,7 @@ public sealed class PeerConnection
             // here, before any frame is read, so nothing keyed on it (the
             // registry, the per-peer mute) can ever see a self-asserted
             // value; the Hello's did is only checked for agreement below.
-            if (_ssl.RemoteCertificate is not { } remoteCert)
+            if (ssl.RemoteCertificate is not { } remoteCert)
                 throw new AuthenticationException("no peer certificate after handshake");
             var leaf = remoteCert as X509Certificate2 ?? new X509Certificate2(remoteCert);
             _verifiedDid = Identity.ComputeDid(leaf);
@@ -211,9 +260,16 @@ public sealed class PeerConnection
     /// inline, large ones as FileChunk/FileEnd streams after the item
     /// frame, per StreamPlanner. The whole sequence goes out under the
     /// write lock so nothing interleaves with it. See PROTOCOL.md §6.5, §10.
-    public async Task SendItemAsync(ClipboardItem item)
+    public Task SendItemAsync(ClipboardItem item) => SendItemAsync(item, StreamPlanner.MaxItemBytes);
+
+    public async Task SendItemAsync(ClipboardItem item, ulong maxItemBytes)
     {
         if (_ssl is null || _closed) return;
+        if (!SyncAllowed)
+        {
+            Identity.Log("PeerConnection: not sending, pairing with this peer is not confirmed");
+            return;
+        }
         var generation = Interlocked.Increment(ref _sendGeneration);
 
         await _writeLock.WaitAsync();
@@ -228,7 +284,7 @@ public sealed class PeerConnection
 
             // Planned under the write lock, so stream ids go on the wire in
             // the order they were allocated.
-            var plan = StreamPlanner.Plan(item, PeerStreams, () => _nextStreamId++);
+            var plan = StreamPlanner.Plan(item, PeerStreams, () => _nextStreamId++, maxItemBytes);
             foreach (var d in plan.Dropped)
                 Identity.Log($"PeerConnection: dropping {d.Mime} ({d.Size / (1024.0 * 1024.0):F1} MB): {d.Reason}");
             if (plan.WireItem is null)
@@ -270,7 +326,7 @@ public sealed class PeerConnection
     private async Task SendHelloAsync()
     {
         await SendAsync(Codec.EncodeHello(_identity.Did, Environment.MachineName, LocalCaps,
-            Identity.AppVersion));
+            Identity.AppVersion, _trust.IsConfirmed(PeerHex)));
     }
 
     /// App-level keepalive: detects dead links (sleep, AP roam) that TCP
@@ -357,8 +413,207 @@ public sealed class PeerConnection
                 _peerCaps = Codec.DecodeHelloCaps(body);
                 PeerVersion = Codec.DecodeHelloVersion(body);
                 Identity.Log($"Hello from: name={PeerName}, ver={PeerVersion ?? "?"}, did={Convert.ToHexString(PeerDid).ToLowerInvariant()}");
+                BeginPairingIfNeeded(Codec.DecodeHelloPaired(body));
                 OnReady?.Invoke();
                 break;
+            case MessageType.PairCommit:
+            case MessageType.PairNonce:
+            case MessageType.PairReveal:
+            case MessageType.PairConfirm:
+            case MessageType.PairCancel:
+                HandlePairing(t.Value, body);
+                break;
+            case MessageType.ClipboardItem:
+            case MessageType.FileChunk:
+            case MessageType.FileEnd:
+                // Nothing a peer sends is acted on until it is confirmed.
+                if (!SyncAllowed)
+                {
+                    Identity.Log($"PeerConnection: ignoring {t} from an unconfirmed peer");
+                    break;
+                }
+                HandleItemFrame(t.Value, body);
+                break;
+            case MessageType.Ping:
+                _ = SendAsync(Codec.EncodePong());
+                break;
+            case MessageType.Pong:
+                break;
+        }
+    }
+
+    private string PeerHex => Convert.ToHexString(_verifiedDid!).ToLowerInvariant();
+
+    // ---- pairing (PROTOCOL.md §7) -------------------------------------
+
+    private void BeginPairingIfNeeded(bool? peerSaysPaired)
+    {
+        var hex = PeerHex;
+        var localPaired = _trust.IsConfirmed(hex);
+        var peerPairs = _peerCaps.Contains("pair");
+        bool start;
+        lock (_pairLock)
+        {
+            if (_phase != PairPhase.None || _syncAllowed) return;      // a repeated Hello changes nothing
+            if (!peerPairs)
+            {
+                // A peer from before pairing existed. One already confirmed
+                // (trusted under 0.8) keeps working; one that is not cannot
+                // be paired until it is updated.
+                _syncAllowed = localPaired;
+                _phase = localPaired ? PairPhase.None : PairPhase.NeedsUpdate;
+                start = false;
+            }
+            else if (localPaired && peerSaysPaired == true)
+            {
+                _syncAllowed = true;
+                start = false;
+            }
+            else
+            {
+                _phase = PairPhase.Exchanging;
+                _committer = Net.Pairing.IsCommitter(_identity.DidHex, hex);
+                start = true;
+            }
+        }
+        if (!start)
+        {
+            Identity.Log($"PeerConnection: {hex[..8]} sync allowed={SyncAllowed} phase={Pairing}");
+            return;
+        }
+        if (!PairingAttempts.TryBegin(hex))
+        {
+            Identity.Log($"PeerConnection: {hex[..8]} used every pairing attempt, no longer trusted");
+            Untrust(hex);
+            throw new InvalidDataException("pairing attempts exhausted");
+        }
+        Identity.Log($"PeerConnection: pairing with {hex[..8]}, we {(_committer ? "commit" : "respond")}");
+        if (_committer)
+        {
+            _myNonce = Net.Pairing.NewNonce();
+            var (low, high) = OrderedDids();
+            _ = SendAsync(Codec.EncodePair(MessageType.PairCommit, Net.Pairing.Commit(_myNonce, low, high)));
+        }
+    }
+
+    private (byte[] Low, byte[] High) OrderedDids() =>
+        Net.Pairing.IsCommitter(_identity.DidHex, PeerHex)
+            ? (_identity.Did, _verifiedDid!) : (_verifiedDid!, _identity.Did);
+
+    /// Any pairing frame that arrives out of turn closes the connection:
+    /// the exchange is only sound if each step happens once, in order.
+    private void HandlePairing(MessageType t, CBORObject body)
+    {
+        bool changed = false, complete = false;
+        byte[]? reply = null;
+        var (low, high) = OrderedDids();
+        lock (_pairLock)
+        {
+            switch (t)
+            {
+                case MessageType.PairCommit:
+                    if (_phase != PairPhase.Exchanging || _committer || _peerCommit is not null)
+                        throw new InvalidDataException("unexpected PairCommit");
+                    _peerCommit = Codec.DecodePairValue(body, "commit") ?? throw new InvalidDataException("bad PairCommit");
+                    _myNonce = Net.Pairing.NewNonce();
+                    reply = Codec.EncodePair(MessageType.PairNonce, _myNonce);
+                    break;
+                case MessageType.PairNonce:
+                    if (_phase != PairPhase.Exchanging || !_committer || _myNonce is null || _peerNonce is not null)
+                        throw new InvalidDataException("unexpected PairNonce");
+                    _peerNonce = Codec.DecodePairValue(body, "nonce") ?? throw new InvalidDataException("bad PairNonce");
+                    reply = Codec.EncodePair(MessageType.PairReveal, _myNonce);
+                    _code = Net.Pairing.Code(low, high, _myNonce, _peerNonce);
+                    _phase = PairPhase.AwaitingUser;
+                    changed = true;
+                    break;
+                case MessageType.PairReveal:
+                    if (_phase != PairPhase.Exchanging || _committer || _peerCommit is null || _myNonce is null)
+                        throw new InvalidDataException("unexpected PairReveal");
+                    _peerNonce = Codec.DecodePairValue(body, "nonce") ?? throw new InvalidDataException("bad PairReveal");
+                    if (!Net.Pairing.SameBytes(Net.Pairing.Commit(_peerNonce, low, high), _peerCommit))
+                        throw new InvalidDataException("PairReveal does not match its commitment");
+                    _code = Net.Pairing.Code(low, high, _peerNonce, _myNonce);
+                    _phase = PairPhase.AwaitingUser;
+                    changed = true;
+                    break;
+                case MessageType.PairConfirm:
+                    if (_code is null || _remoteConfirmed) throw new InvalidDataException("unexpected PairConfirm");
+                    _remoteConfirmed = true;
+                    complete = _localConfirmed;
+                    break;
+                case MessageType.PairCancel:
+                    break;
+            }
+        }
+        if (t == MessageType.PairCancel)
+        {
+            Identity.Log($"PeerConnection: {PeerHex[..8]} cancelled pairing");
+            Untrust(PeerHex);
+            throw new InvalidDataException("pairing cancelled by peer");
+        }
+        if (reply is not null) _ = SendAsync(reply);
+        if (complete) CompletePairing();
+        else if (changed)
+        {
+            Identity.Log($"PeerConnection: pairing code ready for {PeerHex[..8]}");
+            OnPairingChanged?.Invoke();
+        }
+    }
+
+    /// The user says the code matches the one on the other device.
+    public void ConfirmPairing()
+    {
+        bool complete;
+        lock (_pairLock)
+        {
+            if (_phase != PairPhase.AwaitingUser || _localConfirmed) return;
+            _localConfirmed = true;
+            _phase = PairPhase.AwaitingPeer;
+            complete = _remoteConfirmed;
+        }
+        Identity.Log($"PeerConnection: pairing confirmed here for {PeerHex[..8]}");
+        _ = SendAsync(Codec.EncodePair(MessageType.PairConfirm));
+        if (complete) CompletePairing();
+        else OnPairingChanged?.Invoke();
+    }
+
+    /// The user says the codes differ, or changed their mind.
+    public void CancelPairing()
+    {
+        if (_verifiedDid is null) return;
+        var hex = PeerHex;
+        Identity.Log($"PeerConnection: pairing cancelled here for {hex[..8]}");
+        Untrust(hex);
+        _ = SendAsync(Codec.EncodePair(MessageType.PairCancel)).ContinueWith(_ => Close());
+    }
+
+    private void CompletePairing()
+    {
+        var hex = PeerHex;
+        _trust.Confirm(hex);
+        lock (_pairLock)
+        {
+            _syncAllowed = true;
+            _phase = PairPhase.None;
+            _code = null;
+        }
+        PairingAttempts.Reset(hex);
+        Identity.Log($"PeerConnection: paired with {hex[..8]}");
+        OnPairingChanged?.Invoke();
+    }
+
+    private void Untrust(string hex)
+    {
+        _trust.Remove(hex);
+        lock (_pairLock) { _syncAllowed = false; _phase = PairPhase.None; _code = null; }
+        OnUntrusted?.Invoke(hex);
+    }
+
+    private void HandleItemFrame(MessageType t, CBORObject body)
+    {
+        switch (t)
+        {
             case MessageType.ClipboardItem:
                 var item = Codec.DecodeClipboardItem(body);
                 if (item is null) break;
@@ -398,11 +653,6 @@ public sealed class PeerConnection
                         OnItem?.Invoke(done);
                     }
                 }
-                break;
-            case MessageType.Ping:
-                _ = SendAsync(Codec.EncodePong());
-                break;
-            case MessageType.Pong:
                 break;
         }
     }

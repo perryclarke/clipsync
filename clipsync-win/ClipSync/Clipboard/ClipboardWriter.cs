@@ -90,7 +90,20 @@ public sealed class ClipboardWriter
             {
                 try
                 {
-                    WinClipboard.SetContent(pkg);
+                    if (item.Sensitive)
+                    {
+                        // Passed on as it was marked where it was copied:
+                        // kept out of Win+V history and the cloud clipboard.
+                        WinClipboard.SetContentWithOptions(pkg, new ClipboardContentOptions
+                        {
+                            IsAllowedInHistory = false,
+                            IsRoamable = false,
+                        });
+                    }
+                    else
+                    {
+                        WinClipboard.SetContent(pkg);
+                    }
                     WinClipboard.Flush();
                     Identity.Log($"ClipboardWriter: applied item seq={item.Seq}");
                 }

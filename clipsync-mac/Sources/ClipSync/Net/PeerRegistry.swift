@@ -15,6 +15,15 @@ struct Peer: Identifiable, Equatable {
     /// network, badging for every stranger's ClipSync would mean a badge
     /// that never clears and means nothing.
     var knocked: Bool = false
+    /// Set while `state` is `.confirming`. The code is nil until the
+    /// exchange has produced one.
+    var pairingCode: String? = nil
+    var pairing: PairPhase = .none
+    /// The one condition the menu-bar badge reports: this device is waiting
+    /// on an answer only this user can give.
+    var needsAnswer: Bool {
+        (state == .pending && knocked) || (state == .confirming && pairing == .awaitingUser)
+    }
     /// First 8 hex chars of the SPKI fingerprint — shown in the TOFU
     /// pair UI so the user can eyeball-verify it matches on both sides.
     var fingerprintShort: String { String(didHex.prefix(8)) }
@@ -22,15 +31,22 @@ struct Peer: Identifiable, Equatable {
     /// no evidence it is unreachable — the honest label between discovery
     /// and the first Hello. Calling that window "offline" would report a
     /// guess as a fact for however long the connect takes.
-    enum State: Equatable { case online, pending, looking, offline }
+    ///
+    /// confirming: connected, but the two devices have not both confirmed
+    /// the pairing code, so nothing is synced yet (PROTOCOL.md §7).
+    enum State: Equatable { case online, pending, looking, offline, confirming }
 
     func with(state: State) -> Peer {
-        Peer(didHex: didHex, name: name, state: state, version: version, knocked: knocked)
+        Peer(didHex: didHex, name: name, state: state, version: version, knocked: knocked,
+             pairingCode: pairingCode, pairing: pairing)
     }
 }
 
 final class PeerRegistry {
     var onRemoteItem: ((ClipboardItem) -> Void)?
+    /// The sender's cap on an item's size (Settings → Content), read at each
+    /// broadcast. Nil means the protocol's own limit.
+    var maxItemBytes: (() -> UInt64)?
     var onChange: (([Peer]) -> Void)?
     /// Fired when the user clicks Trust on a pending peer. Discovery
     /// wires this up to persist to the trust store and kick off a
@@ -74,8 +90,21 @@ final class PeerRegistry {
     // there and every connection callback is dispatched there), so no lock.
 
     func adopt(_ pc: PeerConnection) {
-        pc.onItem = { [weak self] in self?.onRemoteItem?($0) }
+        pc.onItem = { [weak self, weak pc] item in
+            guard let self, let pc, let did = pc.peerDid else { return }
+            let hex = did.map { String(format: "%02x", $0) }.joined()
+            // Pause is both directions: a device you have paused neither
+            // gets your copies nor changes your clipboard.
+            if let gate = self.shouldSyncWith, !gate(hex) {
+                Log.write("Receive: not applying item from %@ (paused)", String(hex.prefix(8)))
+                return
+            }
+            Log.write("Receive: applying item from %@", String(hex.prefix(8)))
+            self.onRemoteItem?(item)
+        }
         pc.onReady = { [weak self] in self?.registerReady(pc) }
+        pc.onPairingChanged = { [weak self] in self?.emit() }
+        pc.onUntrusted = { [weak self] hex in self?.forget(didHex: hex) }
         pc.onClose = { [weak self] in self?.unregister(pc) }
     }
 
@@ -121,12 +150,14 @@ final class PeerRegistry {
 
     /// Whether a copy made now would be sent to anyone.
     var hasRecipients: Bool {
-        connections.keys.contains { shouldSendTo?($0) ?? true }
+        connections.contains { $0.value.syncAllowed && (shouldSyncWith?($0.key) ?? true) }
     }
 
     /// Whether any of those recipients can use Mac-private types.
     var recipientsTakePrivateTypes: Bool {
-        connections.contains { (shouldSendTo?($0.key) ?? true) && $0.value.peerCaps.contains("uti") }
+        connections.contains {
+            $0.value.syncAllowed && (shouldSyncWith?($0.key) ?? true) && $0.value.peerCaps.contains("uti")
+        }
     }
 
     func notePending(name: String, didHex: String?, endpoint: NWEndpoint) {
@@ -245,15 +276,36 @@ final class PeerRegistry {
         // take a while, and a badge still asking after you said yes is worse
         // than one that clears a moment early.
         if knocked.remove(didHex.lowercased()) != nil { emit() }
+        // A fresh click of Trust is a fresh allowance of pairing attempts.
+        PairingAttempts.reset(didHex)
         onTrustRequested?(didHex, entry.peer.name, entry.endpoint)
     }
 
-    /// Consulted for each peer before sending. Nil means send to
-    /// everyone, which is what this class did before pausing existed and
-    /// what it still does if nobody wires it up. Keeping the decision
+    /// The user says the code on this peer's row matches the other device.
+    func confirmPairing(didHex: String) { connections[didHex.lowercased()]?.confirmPairing() }
+
+    /// The user says it does not, or backed out.
+    func cancelPairing(didHex: String) { connections[didHex.lowercased()]?.cancelPairing() }
+
+    /// Consulted for each peer before sending to it and before applying
+    /// anything from it. Nil means sync with everyone. Keeping the decision
     /// outside means the registry never learns what a pause is, and the
     /// global and per-peer cases both arrive through one predicate.
-    var shouldSendTo: ((String) -> Bool)?
+    var shouldSyncWith: ((String) -> Bool)?
+
+    /// Drop the live connection to a peer, if any, and return it to the
+    /// untrusted list. The caller has already removed it from the trust
+    /// store, so it cannot reconnect until trusted again.
+    func forget(didHex: String) {
+        let key = didHex.lowercased()
+        let name = connections[key]?.peerName ?? looking[key]?.name
+        connections.removeValue(forKey: key)?.close()
+        looking.removeValue(forKey: key)
+        firstSeen.removeValue(forKey: key)
+        unreachable.remove(key)
+        Log.write("PeerRegistry: forgot %@ (%@)", String(key.prefix(8)), name ?? "?")
+        emit()
+    }
 
     func broadcast(_ item: ClipboardItem) {
         for (hex, pc) in connections {
@@ -262,12 +314,16 @@ final class PeerRegistry {
             // link; and a send needs saying too, or the absence of a skip
             // line is indistinguishable from the item never reaching this
             // method.
-            if let gate = shouldSendTo, !gate(hex) {
+            guard pc.syncAllowed else {
+                Log.write("Broadcast: not sending to %@ (pairing not confirmed)", String(hex.prefix(8)))
+                continue
+            }
+            if let gate = shouldSyncWith, !gate(hex) {
                 Log.write("Broadcast: not sending to %@ (paused)", String(hex.prefix(8)))
                 continue
             }
             Log.write("Broadcast: sending to %@", String(hex.prefix(8)))
-            pc.send(item: item)
+            pc.send(item: item, maxItemBytes: maxItemBytes?() ?? StreamPlanner.maxItemBytes)
         }
     }
 
@@ -275,8 +331,14 @@ final class PeerRegistry {
         var list: [Peer] = []
         var shown = Set<String>()
         for (hex, pc) in connections {
-            list.append(Peer(didHex: hex, name: pc.peerName ?? "Peer", state: .online,
-                             version: pc.peerVersion))
+            if pc.syncAllowed {
+                list.append(Peer(didHex: hex, name: pc.peerName ?? "Peer", state: .online,
+                                 version: pc.peerVersion))
+            } else {
+                list.append(Peer(didHex: hex, name: pc.peerName ?? "Peer", state: .confirming,
+                                 version: pc.peerVersion, pairingCode: pc.pairingCode,
+                                 pairing: pc.pairing))
+            }
             shown.insert(hex)
         }
         for (hex, entry) in pending where !shown.contains(hex) {

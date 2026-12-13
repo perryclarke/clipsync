@@ -11,13 +11,20 @@ namespace ClipSync.Net;
 /// knocked is waiting on an answer from this user — on a shared network,
 /// badging the tray for every stranger's ClipSync would mean a badge that
 /// never clears and means nothing.
+///
+/// PairingCode / Pairing: set while State is Confirming. The code is null
+/// until the exchange has produced one.
 public sealed record Peer(string DidHex, string Name, PeerState State,
-                          string? Version = null, bool Knocked = false);
+                          string? Version = null, bool Knocked = false,
+                          string? PairingCode = null, PairPhase Pairing = PairPhase.None);
 /// Looking: a trusted peer we have seen advertised but not yet connected
 /// to, and have no evidence is unreachable. It is the honest label between
 /// discovery and the first Hello — calling that window "Offline" reported a
 /// guess as a fact for however long the connect took.
-public enum PeerState { Online, Pending, Looking, Offline }
+///
+/// Confirming: connected, but the two devices have not both confirmed the
+/// pairing code, so nothing is synced yet (PROTOCOL.md §7).
+public enum PeerState { Online, Pending, Looking, Offline, Confirming }
 
 public sealed class PeerRegistry
 {
@@ -62,8 +69,8 @@ public sealed class PeerRegistry
     {
         get
         {
-            foreach (var hex in _connections.Keys)
-                if (ShouldSendTo is not { } gate || gate(hex)) return true;
+            foreach (var (hex, pc) in _connections)
+                if (pc.SyncAllowed && (ShouldSyncWith is not { } gate || gate(hex))) return true;
             return false;
         }
     }
@@ -122,7 +129,7 @@ public sealed class PeerRegistry
             while (_knockOnly.Count >= MaxKnockOnly)
             {
                 var oldest = _knockOnly.MinBy(kv => kv.Value).Key;
-                Forget(oldest);
+                DropRow(oldest);
             }
             _discovered[key] = new Peer(key, key[..8], PeerState.Pending);
             _knockOnly[key] = DateTime.UtcNow;
@@ -137,7 +144,7 @@ public sealed class PeerRegistry
         Emit();
     }
 
-    private void Forget(string key)
+    private void DropRow(string key)
     {
         _discovered.TryRemove(key, out _);
         _knocked.TryRemove(key, out _);
@@ -151,7 +158,7 @@ public sealed class PeerRegistry
     {
         var key = didHex.ToLowerInvariant();
         if (!_discovered.TryGetValue(key, out var peer)) return;
-        if (peer.State == PeerState.Pending) Forget(key);
+        if (peer.State == PeerState.Pending) DropRow(key);
         else if (!_connections.ContainsKey(key)) _unreachable.TryAdd(key, 0);
         Emit();
     }
@@ -164,7 +171,7 @@ public sealed class PeerRegistry
         foreach (var (key, at) in _knockOnly)
         {
             if (nowUtc - at <= KnockLifetime) continue;
-            Forget(key);
+            DropRow(key);
             changed = true;
         }
         if (changed) Emit();
@@ -176,8 +183,34 @@ public sealed class PeerRegistry
     /// that clears a moment early.
     public void NoteTrusted(string didHex)
     {
+        // A fresh click of Trust is a fresh allowance of pairing attempts.
+        PairingAttempts.Reset(didHex.ToLowerInvariant());
         if (_knocked.TryRemove(didHex.ToLowerInvariant(), out _)) Emit();
     }
+
+    /// The user says the code on this peer's row matches the other device.
+    public void ConfirmPairing(string didHex)
+    {
+        if (_connections.TryGetValue(didHex.ToLowerInvariant(), out var pc)) pc.ConfirmPairing();
+    }
+
+    /// The user says it does not, or backed out.
+    public void CancelPairing(string didHex)
+    {
+        if (_connections.TryGetValue(didHex.ToLowerInvariant(), out var pc)) pc.CancelPairing();
+    }
+
+    /// Whether any peer is showing a code this user has not answered: the
+    /// state the tray badge reports, alongside a knock.
+    public static bool NeedsAnswer(Peer p) =>
+        (p.State == PeerState.Pending && p.Knocked)
+        || (p.State == PeerState.Confirming && p.Pairing == PairPhase.AwaitingUser);
+
+    private static Peer Connected(string hex, PeerConnection pc) =>
+        pc.SyncAllowed
+            ? new Peer(hex, pc.PeerName ?? "Peer", PeerState.Online, pc.PeerVersion)
+            : new Peer(hex, pc.PeerName ?? "Peer", PeerState.Confirming, pc.PeerVersion,
+                       PairingCode: pc.PairingCode, Pairing: pc.Pairing);
 
     /// Called by Discovery when a connect attempt has tried every address
     /// the peer advertised and failed: that is real evidence, so stop
@@ -206,8 +239,20 @@ public sealed class PeerRegistry
     public void Adopt(PeerConnection pc)
     {
         pc.OnRefused = OnRefusedInbound;
+        pc.OnPairingChanged = Emit;
+        pc.OnUntrusted = Forget;
         pc.OnItem = item =>
         {
+            if (pc.PeerDid is not { } from) return;
+            var fromHex = Convert.ToHexString(from).ToLowerInvariant();
+            // Pause is both directions: a device you have paused neither
+            // gets your copies nor changes your clipboard.
+            if (ShouldSyncWith is { } gate && !gate(fromHex))
+            {
+                Security.Identity.Log($"Receive: not applying item from {fromHex[..8]} (paused)");
+                return;
+            }
+            Security.Identity.Log($"Receive: applying item from {fromHex[..8]}");
             try { OnRemoteItem?.Invoke(item); }
             catch (Exception ex) { Security.Identity.Log($"OnRemoteItem error: {ex.Message}"); }
         };
@@ -266,7 +311,7 @@ public sealed class PeerRegistry
         var connected = new HashSet<string>();
         foreach (var (hex, pc) in _connections)
         {
-            list.Add(new Peer(hex, pc.PeerName ?? "Peer", PeerState.Online, pc.PeerVersion));
+            list.Add(Connected(hex, pc));
             connected.Add(hex);
         }
         foreach (var (hex, peer) in _discovered)
@@ -278,12 +323,30 @@ public sealed class PeerRegistry
         return list;
     }
 
-    /// Consulted for each peer before sending. Null means send to everyone, which
-    /// is what this class did before pausing existed and what it still does
-    /// if nobody wires it up. Keeping the decision outside means the registry
-    /// does not need to know what a pause is, and the global and per-peer
-    /// cases both arrive through one predicate.
-    public Func<string, bool>? ShouldSendTo;
+    /// Consulted for each peer before sending to it and before applying
+    /// anything from it. Null means sync with everyone. Keeping the decision
+    /// outside means the registry does not need to know what a pause is, and
+    /// the global and per-peer cases both arrive through one predicate.
+    public Func<string, bool>? ShouldSyncWith;
+
+    /// The sender's cap on an item's size (Settings → Content), read at each
+    /// broadcast. Null means the protocol's own limit.
+    public Func<ulong>? MaxItemBytes;
+
+    /// Drop the live connection to a peer, if any, and return it to the
+    /// untrusted list. The caller has already removed it from the trust
+    /// store, so it cannot reconnect until trusted again.
+    public void Forget(string didHex)
+    {
+        var key = didHex.ToLowerInvariant();
+        if (_connections.TryRemove(key, out var pc)) pc.Close();
+        if (_discovered.TryGetValue(key, out var peer))
+            _discovered[key] = peer with { State = PeerState.Pending };
+        _firstSeen.TryRemove(key, out _);
+        _unreachable.TryRemove(key, out _);
+        Security.Identity.Log($"PeerRegistry: forgot {key[..Math.Min(8, key.Length)]}");
+        Emit();
+    }
 
     public void Broadcast(ClipboardItem item)
     {
@@ -293,13 +356,18 @@ public sealed class PeerRegistry
             // nothing arrive with no way to tell a pause from a broken link;
             // and a send needs saying too, or the absence of a skip line is
             // indistinguishable from the item never reaching this method.
-            if (ShouldSendTo is { } gate && !gate(hex))
+            if (!pc.SyncAllowed)
+            {
+                Security.Identity.Log($"Broadcast: not sending to {hex[..8]} (pairing not confirmed)");
+                continue;
+            }
+            if (ShouldSyncWith is { } gate && !gate(hex))
             {
                 Security.Identity.Log($"Broadcast: not sending to {hex[..8]} (paused)");
                 continue;
             }
             Security.Identity.Log($"Broadcast: sending to {hex[..8]}");
-            _ = pc.SendItemAsync(item);
+            _ = pc.SendItemAsync(item, MaxItemBytes?.Invoke() ?? StreamPlanner.MaxItemBytes);
         }
     }
 
@@ -309,7 +377,7 @@ public sealed class PeerRegistry
         var connected = new HashSet<string>();
         foreach (var (hex, pc) in _connections)
         {
-            list.Add(new Peer(hex, pc.PeerName ?? "Peer", PeerState.Online, pc.PeerVersion));
+            list.Add(Connected(hex, pc));
             connected.Add(hex);
         }
         foreach (var (hex, peer) in _discovered)

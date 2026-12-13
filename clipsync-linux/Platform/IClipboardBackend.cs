@@ -52,4 +52,9 @@ public interface IClipboardBackend : IDisposable
     /// Take ownership of the clipboard and serve `data` until something
     /// else claims it.
     void SetSelection(IReadOnlyDictionary<string, byte[]> data);
+
+    /// Present the clipboard as it stands now to `onSelection`, as if it had
+    /// just changed. For Send Clipboard Now. Does nothing when the current
+    /// content is something this backend itself put there.
+    void Reoffer(Action<IClipboardOffer> onSelection);
 }

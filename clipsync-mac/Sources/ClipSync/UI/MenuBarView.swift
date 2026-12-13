@@ -32,6 +32,9 @@ struct MenuBarView: View {
                     SettingsWindowController.shared.show(coordinator: coordinator,
                                                          debug: option)
                 }
+                MenuActionRow(icon: "paperplane", title: "Send Clipboard Now") {
+                    coordinator.sendClipboardNow()
+                }
                 MenuActionRow(icon: coordinator.globalPaused ? "play.fill" : "pause.fill",
                               title: coordinator.globalPaused ? "Resume syncing" : "Pause syncing") {
                     coordinator.setGlobalPause(!coordinator.globalPaused)
@@ -92,6 +95,70 @@ struct MenuBarView: View {
 
     @ViewBuilder
     private func peerRow(_ peer: Peer) -> some View {
+        if peer.state == .confirming {
+            confirmingRow(peer)
+        } else {
+            ordinaryRow(peer)
+        }
+    }
+
+    /// A device that is connected but not yet paired. The code is the whole
+    /// point of the row, so it gets the room: the user is about to read it
+    /// off one screen and find it on another.
+    @ViewBuilder
+    private func confirmingRow(_ peer: Peer) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle().fill(Color.blue).frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+                Text(peer.name).fontWeight(.medium).lineLimit(1).truncationMode(.tail)
+                Spacer()
+            }
+            switch peer.pairing {
+            case .needsUpdate:
+                Text("Update ClipSync on \(peer.name) to pair with it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { coordinator.forgetDevice(peer.didHex) }
+                        .controlSize(.small)
+                }
+            case .awaitingUser, .awaitingPeer:
+                Text(peer.pairing == .awaitingUser
+                     ? "Check that \(peer.name) shows the same code."
+                     : "Waiting for \(peer.name) to confirm.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(Pairing.display(peer.pairingCode ?? ""))
+                    .font(.system(size: 26, weight: .semibold, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .textSelection(.disabled)
+                    .accessibilityLabel("Pairing code \((peer.pairingCode ?? "").map(String.init).joined(separator: " "))")
+                HStack {
+                    Spacer()
+                    Button("Cancel") { coordinator.cancelPairing(peer.didHex) }
+                        .controlSize(.small)
+                    if peer.pairing == .awaitingUser {
+                        Button("Codes match") { coordinator.confirmPairing(peer.didHex) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                }
+            default:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Pairing…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private func ordinaryRow(_ peer: Peer) -> some View {
         let paused = coordinator.isPeerPaused(peer.didHex)
         HStack(spacing: 8) {
             Circle()
@@ -143,10 +210,10 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help(paused ? "Resume syncing to \(peer.name)"
-                             : "Pause syncing to \(peer.name)")
-                .accessibilityLabel(paused ? "Resume syncing to \(peer.name)"
-                                           : "Pause syncing to \(peer.name)")
+                .help(paused ? "Resume syncing with \(peer.name)"
+                             : "Pause syncing with \(peer.name)")
+                .accessibilityLabel(paused ? "Resume syncing with \(peer.name)"
+                                           : "Pause syncing with \(peer.name)")
             }
         }
         .padding(.horizontal, 8)
@@ -163,7 +230,7 @@ struct MenuBarView: View {
         if paused && peer.state == .online { return .orange }
         switch peer.state {
         case .online:  return .green
-        case .pending: return .blue
+        case .pending, .confirming: return .blue
         case .looking, .offline: return .orange
         }
     }
@@ -205,6 +272,7 @@ struct MenuBarView: View {
         switch peer.state {
         case .online:  return "Online"
         case .pending: return "Waiting to be trusted"
+        case .confirming: return "Pairing"
         case .looking: return "Looking…"
         case .offline: return "Offline"
         }

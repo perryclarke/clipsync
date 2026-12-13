@@ -39,6 +39,9 @@ public sealed class TrayIcon
             _icon.DispatcherQueue?.TryEnqueue(() =>
             {
                 TrayPopup.RefreshIfVisible(peers);
+                // Pairing completing or being cancelled changes the trust
+                // store from under the list in Settings.
+                SettingsWindow.RefreshTrustedIfOpen();
                 // A device going pending has to reach the tray icon, or a
                 // peer waiting to be trusted is invisible until the user
                 // happens to open the popup.
@@ -56,8 +59,7 @@ public sealed class TrayIcon
     /// row and a Trust button. Hidden devices are a display preference, so
     /// they do not raise it either.
     private static bool NeedsAttention()
-        => App.Current.Peers.GetAll().Any(p => p.State == PeerState.Pending
-                                               && p.Knocked
+        => App.Current.Peers.GetAll().Any(p => PeerRegistry.NeedsAnswer(p)
                                                && !App.Current.Settings.IsHidden(p.DidHex));
 
     /// The tray is the only place a global pause — or a device waiting to be

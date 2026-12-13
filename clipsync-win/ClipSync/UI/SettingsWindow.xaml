@@ -72,7 +72,11 @@
                        Margin="0,0,0,8"
                        AutomationProperties.HeadingLevel="Level1"/>
 
-            <controls:SettingsCard Grid.Row="1"
+            <!-- Row 1 holds General's card and the whole Content section in
+                 one panel, so adding the section did not mean renumbering
+                 every row below it. -->
+            <StackPanel Grid.Row="1" Spacing="4">
+            <controls:SettingsCard
                     Header="Start ClipSync when you sign in"
                     Description="Opens in the notification area each time you sign in to Windows.">
                 <controls:SettingsCard.HeaderIcon>
@@ -82,6 +86,56 @@
                               OnContent="" OffContent=""
                               AutomationProperties.Name="Start ClipSync when you sign in"/>
             </controls:SettingsCard>
+
+            <TextBlock Text="Content"
+                       Style="{StaticResource BodyStrongTextBlockStyle}"
+                       Margin="0,12,0,4"
+                       AutomationProperties.HeadingLevel="Level1"/>
+
+            <controls:SettingsCard
+                    Header="Send copies automatically"
+                    Description="When off, nothing is sent until you choose Send Clipboard Now from the tray menu, or press Ctrl+Alt+Shift+V.">
+                <controls:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE724;"/>
+                </controls:SettingsCard.HeaderIcon>
+                <ToggleSwitch x:Name="AutoSendToggle" Toggled="OnContentToggled"
+                              OnContent="" OffContent=""
+                              AutomationProperties.Name="Send copies automatically"/>
+            </controls:SettingsCard>
+
+            <controls:SettingsCard
+                    Header="Sync text only"
+                    Description="Images, formatted text and files stay on this PC.">
+                <controls:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE8D2;"/>
+                </controls:SettingsCard.HeaderIcon>
+                <ToggleSwitch x:Name="TextOnlyToggle" Toggled="OnContentToggled"
+                              OnContent="" OffContent=""
+                              AutomationProperties.Name="Sync text only"/>
+            </controls:SettingsCard>
+
+            <controls:SettingsCard
+                    Header="Largest item to sync"
+                    Description="Anything larger that you copy is not sent.">
+                <controls:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE9F9;"/>
+                </controls:SettingsCard.HeaderIcon>
+                <ComboBox x:Name="MaxSizeCombo" SelectionChanged="OnMaxSizeChanged"
+                          MinWidth="110"
+                          AutomationProperties.Name="Largest item to sync"/>
+            </controls:SettingsCard>
+
+            <controls:SettingsCard
+                    Header="Sync items marked private"
+                    Description="Password managers mark what they copy as private. Off, those copies stay on this PC. On, they are sent, and kept out of clipboard history on the devices that receive them.">
+                <controls:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE72E;"/>
+                </controls:SettingsCard.HeaderIcon>
+                <ToggleSwitch x:Name="SyncPrivateToggle" Toggled="OnContentToggled"
+                              OnContent="" OffContent=""
+                              AutomationProperties.Name="Sync items marked private"/>
+            </controls:SettingsCard>
+            </StackPanel>
 
             <TextBlock Grid.Row="2" Text="Privacy"
                        Style="{StaticResource BodyStrongTextBlockStyle}"
@@ -225,13 +279,27 @@
                  on their row. On an office subnet full of other people's
                  computers this is the difference between a peer list and a
                  directory of the whole floor. Rows are built in code. -->
-            <controls:SettingsExpander Grid.Row="7" x:Name="HiddenExpander"
+            <StackPanel Grid.Row="7" Spacing="4">
+            <!-- Every device this PC will sync with, on the network or not,
+                 each with the one way to stop: Forget. Kept here rather than
+                 on the tray popup's rows so a destructive action is not one
+                 slip away from the pause button. Rows are built in code. -->
+            <controls:SettingsExpander x:Name="TrustedExpander"
+                    Header="Trusted devices"
+                    Description="Devices you trust appear here.">
+                <controls:SettingsExpander.HeaderIcon>
+                    <FontIcon Glyph="&#xE8D7;"/>
+                </controls:SettingsExpander.HeaderIcon>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander x:Name="HiddenExpander"
                     Header="Hidden devices"
                     Description="Devices you've hidden from the device list.">
                 <controls:SettingsExpander.HeaderIcon>
                     <FontIcon Glyph="&#xED1A;"/>
                 </controls:SettingsExpander.HeaderIcon>
             </controls:SettingsExpander>
+            </StackPanel>
 
             <!-- Reset and Debug both appear only when Settings was opened
                  with Alt held. They are what you go looking for when
