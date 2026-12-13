@@ -1206,3 +1206,99 @@ was rewritten in the same change to describe what the clients do; read §2,
 - **Interop with 0.8.5** was reasoned about, not tested: 1.0 sends no
   `hint`, no file URLs, pings less often, and a 0.8.5 Windows peer will
   still echo. Upgrade every machine together.
+
+## Handoff 2026-12-12 — 1.0: pairing, settings, manual send, forget, files
+
+Written on the Mac, same day as the hardening batch above. Design record:
+`docs/superpowers/specs/2026-12-12-v1-pairing-settings-files-design.md`.
+Every interface choice in it was Perry's, from options put to him.
+
+### What changed, all three platforms
+
+- **Pairing by code** (`PROTOCOL.md` §7.2). Trust lets a peer connect;
+  both users confirming the same six digits lets it sync.
+- **Pause is both directions.** `ShouldSendTo` / `shouldSendTo` is now
+  `ShouldSyncWith` / `shouldSyncWith` and gates receiving too.
+- **Settings → Content:** Send copies automatically, Sync text only,
+  Largest item to sync (default 25 MB), Sync items marked private.
+- **Send Clipboard Now** in the menu; ⌃⌥⌘V on macOS, Ctrl+Alt+Shift+V on
+  Windows.
+- **Settings → Trusted devices**, each with Forget.
+- **Copied files send their contents** and arrive in `Downloads/ClipSync`
+  and on the clipboard.
+- **Version 1.0.0** everywhere.
+
+### Verified on this Mac
+
+- `swift test`: 152 passed, 3 skipped (the two TLS loopback tests and the
+  interop test, all opt-in). With `CLIPSYNC_TLS_LOOPBACK=1` the two TLS
+  tests pass.
+- Linux project: 143 passed, on macOS.
+- `InteropTests`, Swift connection against the C# one over a socket:
+  passes with the Swift side as committer and as responder, the two codes
+  equal each time, a 200 KB and a 300 KB streamed format reassembled byte
+  for byte, the `sensitive` flag crossing both ways.
+- Windows `Net/`, `Security/`, `Clipboard/`, `SendNowHotKey.cs`:
+  type-check against the WinRT projections (recipe in the entry above;
+  the scratch project is at `~/tmp/clipsync-wincheck` on this machine).
+  `ClipSync.Core` tests: 70 pass, the usual 8 Windows-only ones fail.
+- **Live, release build signed with the Apple Development identity,
+  against DEEPTHOUGHT (still 0.8):**
+  - hot key registers;
+  - DEEPTHOUGHT, trusted before pairing existed and advertising no
+    `pair`, logs `has no pairing: sync allowed=true` and syncs;
+  - a plain copy logs `sending item` then `Broadcast: sending`;
+  - a copy marked `org.nspasteboard.ConcealedType` logs `marked concealed
+    or transient, not sending`;
+  - a copied file logs `copied files not read (… no peer takes files)`;
+  - a copy with text, HTML and RTF is sent as 3 formats, DEEPTHOUGHT
+    echoes back 2 (the 0.8 Windows bug the hardening batch fixes), and
+    the Mac logs `Receive: applying item`, `applied item … (2 formats)`,
+    then `is our own write, not sending`. So the marker works, and the
+    echo is real: until DEEPTHOUGHT is updated the Mac's clipboard still
+    loses its RTF a moment after a rich copy.
+
+### NOT verified
+
+- **No interface was looked at.** Not the Mac popover's pairing row or
+  the two new Settings sections, not Linux's, not Windows'. They compile
+  (Mac, Linux) or were written blind (Windows XAML). The Mac Settings
+  window was changed from a fixed stack to a scroll view; check it first.
+- **The Windows app was not built.** `TrayPopup.xaml(.cs)` and
+  `SettingsWindow.xaml(.cs)` are the unchecked part: the XAML is
+  well-formed and every handler and named control it uses exists, which
+  is all that could be established here. Likeliest trouble:
+  `SettingsExpander.Items` rows for Trusted devices (copied from the
+  Hidden devices code), the `ComboBox` inside a `SettingsCard`, and the
+  popup's height with a pairing row in it (it measures itself).
+- **Pairing between two real 1.0 machines.** There was one 1.0 machine.
+  The exchange is tested end to end in each language and across the two,
+  but over TCP with the handshake skipped, never over TLS between two
+  devices, and never with a person reading the codes.
+- **File transfer between two machines**, for the same reason. On
+  Windows nothing of it has run: `GetStorageItemsAsync`, the
+  `Zone.Identifier` write, `SetStorageItems`. On Linux the
+  `x-special/gnome-copied-files` and `text/uri-list` targets are served
+  to a fake backend in tests; whether Nautilus pastes from them is
+  unchecked.
+- **The Windows hot key and `SetContentWithOptions`** (the private
+  flag). Type-checked only.
+- **The pause, auto-send, text-only and size settings live.** Their
+  logic is unit-tested on every platform; nobody toggled one in a
+  running app.
+- **Notarization.** `build-dmg.sh` takes `NOTARY_PROFILE`; never run.
+- Still open from the entry above: the Linux 200 ms wake and Avahi
+  `ItemRemove`.
+
+### Order to check things in, on Windows and Linux
+
+1. Build. Fix whatever the XAML compiler says.
+2. Start with `--debug`, confirm an existing 0.8-era trust still syncs.
+3. Copy text, then something rich, then an image, and read the log for
+   `change is our own write` on the *receiving* machine. That line is the
+   echo fix. If it is missing on Windows, see item 2 under "Windows
+   clipboard behaviour" in the entry above.
+4. `--reset` on two machines, trust each other, compare the codes.
+5. Copy a file each way.
+6. Copy from a password manager with the private setting off, then on;
+   on Windows check Win+V history does not show it.
