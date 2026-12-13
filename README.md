@@ -4,7 +4,7 @@ LAN-only, end-to-end encrypted clipboard sync between macOS 15+,
 Windows 11 25H2+ and Ubuntu 26.04+. No cloud. mDNS + mTLS 1.3 over IPv6. Items land in
 both the active clipboard and the OS clipboard history where the OS has
 one (macOS 15 Clipboard History / Win+V; Linux has no equivalent — see
-*Platform differences on Linux*). Current release: **0.8.5** on all three,
+*Platform differences on Linux*). Current release: **1.0.0** on all three,
 kept in step because they share a wire protocol and a settings schema.
 
 ## Installation
@@ -13,7 +13,10 @@ Download the installer for your platform from the
 [releases page](https://github.com/perryclarke/clipsync/releases). Install
 the same release everywhere: the clients are versioned together, though
 what actually decides compatibility is the protocol's `caps` field rather
-than the version number.
+than the version number. 1.0 still syncs with a machine left on 0.8 that
+it already trusted, but an 0.8 Windows machine echoes rich copies back
+in a reduced form, and nothing new can be paired with it, so update them
+all.
 
 **macOS 15+.** Open `ClipSync.dmg` and drag ClipSync to Applications. The
 build is signed with an Apple Development certificate but not notarized,
@@ -22,7 +25,7 @@ double-click. Leave it in /Applications; the "Open ClipSync at login"
 toggle needs it there to work.
 
 **Windows 11 25H2+.** Run `ClipSync.msi`. It installs per user and
-upgrades an existing 0.6.x or 0.7.x in place, closing and relaunching a
+upgrades an existing 0.6.x, 0.7.x or 0.8.x in place, closing and relaunching a
 running ClipSync by itself. It is signed with a self-signed certificate
 that Windows will not validate, so expect an unknown-publisher warning;
 the MSI installs regardless. The matching public certificate is not a
@@ -32,7 +35,7 @@ yourself and importing that file into *Trusted Root Certification
 Authorities* and *Trusted Publishers*.
 
 **Ubuntu 26.04+.** Install with `sudo apt install
-./clipsync_0.8.5_amd64.deb` rather than `dpkg -i`, so the dependencies
+./clipsync_1.0.0_amd64.deb` rather than `dpkg -i`, so the dependencies
 resolve. Files land in `/opt/clipsync` with a `/usr/bin/clipsync`
 symlink, alongside a `systemd --user` unit and an autostart entry, and
 the daemon starts at your next login; `systemctl --user daemon-reload &&
