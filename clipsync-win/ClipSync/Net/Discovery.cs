@@ -553,6 +553,9 @@ public sealed class Discovery
             // the registry stops showing it as Looking. (Falling out of the
             // loop with the peer already connected is not that — the check
             // at the top of the loop returned before this line.)
+            // The peer may have connected to us while the last attempt was
+            // still trying: then its failing says nothing about the peer.
+            if (_peers.IsConnected(key)) return;
             _peers.MarkUnreachable(key);
             var n = _failures.AddOrUpdate(key, 1, (_, old) => old + 1);
             // 30 s, 60 s, 120 s … capped at five minutes.

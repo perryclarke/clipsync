@@ -120,10 +120,10 @@ final class PasteboardWatcher {
         }
 
         guard var item = snapshot(policy: policy) else {
-            // A change with nothing readable is worth one line: without it,
+            // A change with nothing to send is worth one line: without it,
             // a denied pasteboard read is indistinguishable from no copy
             // ever happening.
-            Log.write("PasteboardWatcher: change #%d had no readable formats", current)
+            Log.write("PasteboardWatcher: change #%d had nothing to send", current)
             return
         }
 

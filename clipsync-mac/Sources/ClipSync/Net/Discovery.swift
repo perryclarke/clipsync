@@ -238,7 +238,9 @@ final class Discovery {
             // handshake never reached the peer — evidence it is off, so the
             // registry stops showing "Looking…". A live link that later
             // drops (becameReady == true) is a normal disconnect, not this.
-            if !pc.becameReady {
+            // The peer may have connected to us while this attempt was still
+            // trying: then the attempt failing says nothing about it.
+            if !pc.becameReady, self?.peers.isConnected(didHex: didHex) == false {
                 if pc.refusedByPeer {
                     // It answered and said no: it is up, and waiting on its
                     // user to trust us. Keep knocking at the plain interval

@@ -47,6 +47,24 @@ SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
 codesign --force --sign "${SIGN_ID:--}" "$APP"
 echo "Signed with: ${SIGN_ID:-ad-hoc}"
 
+# Notarization, opt-in: NOTARY_PROFILE names a notarytool keychain profile
+# (xcrun notarytool store-credentials). It only works with a Developer ID
+# Application identity and a hardened runtime, so the app is re-signed that
+# way first. Without the variable the build is as it always was: signed,
+# not notarized, opened the first time with right-click → Open.
+# NOTE: written for the 1.0 release and not yet exercised; there was no
+# Developer ID identity on the machine that wrote it.
+NOTARIZE=0
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    if [[ "$SIGN_ID" == Developer\ ID\ Application* ]]; then
+        codesign --force --options runtime --timestamp \
+            --entitlements "$SCRIPT_DIR/ClipSync.entitlements" --sign "$SIGN_ID" "$APP"
+        NOTARIZE=1
+    else
+        echo "NOTARY_PROFILE is set but no Developer ID Application identity was found; not notarizing." >&2
+    fi
+fi
+
 echo "Staging DMG contents..."
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
@@ -96,5 +114,12 @@ DEV_NODE=""
 
 echo "Compressing to $DMG_OUT..."
 hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -o "$DMG_OUT" >/dev/null
+
+if [[ "$NOTARIZE" == 1 ]]; then
+    echo "Notarizing (this waits for Apple)..."
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG_OUT"
+    xcrun notarytool submit "$DMG_OUT" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_OUT"
+fi
 
 echo "Done: $(ls -lh "$DMG_OUT" | awk '{print $5, $9}')"

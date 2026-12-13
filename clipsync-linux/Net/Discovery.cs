@@ -221,6 +221,9 @@ public sealed class Discovery : IAsyncDisposable
 
             // Every advertised address refused. That is evidence, not a
             // guess, so the registry can stop saying "Looking…".
+            // The peer may have connected to us while the last attempt was
+            // still trying: then its failing says nothing about the peer.
+            if (_peers.IsConnected(key)) return;
             _peers.MarkUnreachable(key);
             var n = _failures.AddOrUpdate(key, 1, (_, old) => old + 1);
             // 30 s, 60 s, 120 s … capped at five minutes.
