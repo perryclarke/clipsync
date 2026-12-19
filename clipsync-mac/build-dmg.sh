@@ -85,6 +85,12 @@ MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUT" | awk '/Apple_HFS/ {sub($1FS$2FS,"");
 DISK_NAME="$(basename "$MOUNT_POINT")"
 
 echo "Setting Finder layout..."
+# Finder learns of the new volume a moment after hdiutil returns; asking for
+# the disk before then fails with "Can't get disk" (-1728).
+for _ in $(seq 1 20); do
+    [[ "$(osascript -e "tell application \"Finder\" to exists disk \"$DISK_NAME\"" 2>/dev/null)" == "true" ]] && break
+    sleep 0.5
+done
 osascript <<EOF
 tell application "Finder"
     tell disk "$DISK_NAME"
